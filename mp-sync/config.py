@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from gemini_config import DEFAULT_GEMINI_MODEL
 from nl_expense import parse_asset_account_map
 
 
@@ -83,6 +84,6 @@ class Settings:
             currency=optional("CURRENCY", "ARS"),
             rule_group_title=optional("RULE_GROUP_TITLE", "mp-bot"),
             gemini_api_key=optional("GEMINI_API_KEY"),
-            gemini_model=optional("GEMINI_MODEL", "gemini-2.0-flash-lite"),
+            gemini_model=optional("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
             local_ledger_csv=optional("LOCAL_LEDGER_CSV", "/data/ledger.csv"),
         )

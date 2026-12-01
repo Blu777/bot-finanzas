@@ -15,13 +15,12 @@ Comandos:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import html
 import logging
-import os
 import tempfile
 import time
 from pathlib import Path
-
-import dataclasses
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -36,13 +35,14 @@ from telegram.ext import (
 
 from config import Settings
 from firefly_client import FireflyClient, FireflyError
-from firefly_import import import_csv_file
+from firefly_import import import_csv_file, import_mp_json_file
 from gemini_config import DEFAULT_GEMINI_MODEL
 from gemini_categorizer import categorize_pending
 from nl_expense import (
-    Ledger, parse_asset_account_map, parse_expenses, record_expense,
+    Ledger, parse_expenses, record_expense,
     start_background_sync_worker,
 )
+from retry_utils import call_with_retries
 
 
 logging.basicConfig(
@@ -52,40 +52,46 @@ logging.basicConfig(
 log = logging.getLogger("mp-bot")
 
 
-BOT_VERSION = "1.4"
+BOT_VERSION = "1.5"
 
-_cfg = Settings.from_env()
-BOT_TOKEN = _cfg.bot_token
-ALLOWED_CHATS = _cfg.allowed_chats
-FIREFLY_URL = _cfg.firefly_url
-FIREFLY_TOKEN = _cfg.firefly_token
-ASSET_ID = _cfg.asset_id
-ASSET_ACCOUNTS = _cfg.asset_accounts
-CURRENCY = _cfg.currency
-RULE_GROUP_TITLE = _cfg.rule_group_title
-GEMINI_API_KEY = _cfg.gemini_api_key
-GEMINI_MODEL = _cfg.gemini_model or DEFAULT_GEMINI_MODEL
-LOCAL_LEDGER_CSV = _cfg.local_ledger_csv
+BOT_TOKEN: str = ""
+ALLOWED_CHATS: frozenset[int] = frozenset()
+FIREFLY_URL: str = ""
+FIREFLY_TOKEN: str = ""
+ASSET_ID: int = 0
+ASSET_ACCOUNTS: dict[str, int] = {}
+CURRENCY: str = "ARS"
+RULE_GROUP_TITLE: str = "mp-bot"
+GEMINI_API_KEY: str = ""
+GEMINI_MODEL: str = DEFAULT_GEMINI_MODEL
+LOCAL_LEDGER_CSV: str = "/data/ledger.csv"
 
-
-client = FireflyClient(FIREFLY_URL, FIREFLY_TOKEN)
-ledger = Ledger(LOCAL_LEDGER_CSV)
-
-# Start background sync worker for automatic retry of failed/pending syncs
-start_background_sync_worker(
-    ledger=ledger,
-    firefly=client,
-    asset_id=ASSET_ID,
-    asset_accounts=ASSET_ACCOUNTS,
-    interval_seconds=300,  # 5 minutes
-)
+client: FireflyClient | None = None
+ledger: Ledger | None = None
 
 
-def _validate_asset_accounts():
+def _pre(text: str) -> str:
+    return f"<pre>{html.escape(text)}</pre>"
+
+
+def _code(text: str) -> str:
+    return f"<code>{html.escape(text)}</code>"
+
+
+def _validate_asset_accounts() -> None:
+    assert client is not None
     ids = {ASSET_ID}
     ids.update(ASSET_ACCOUNTS.values())
     for aid in ids:
-        acc = client.get_account(aid)
+        acc = call_with_retries(
+            lambda aid=aid: client.get_account(aid),
+            attempts=5,
+            base_delay=2.0,
+            max_delay=10.0,
+            retry_exceptions=(FireflyError,),
+            log=log,
+            label=f"Firefly validate account #{aid}",
+        )
         if not acc:
             raise RuntimeError(
                 f"Cuenta asset ID {aid} no existe en Firefly. "
@@ -98,7 +104,39 @@ def _validate_asset_accounts():
             )
 
 
-_validate_asset_accounts()
+def _init_runtime() -> None:
+    """Carga configuracion e inicializa clientes/ledger en tiempo de ejecucion."""
+    global BOT_TOKEN, ALLOWED_CHATS, FIREFLY_URL, FIREFLY_TOKEN
+    global ASSET_ID, ASSET_ACCOUNTS, CURRENCY, RULE_GROUP_TITLE
+    global GEMINI_API_KEY, GEMINI_MODEL, LOCAL_LEDGER_CSV
+    global client, ledger
+
+    cfg = Settings.from_env()
+    BOT_TOKEN = cfg.bot_token
+    ALLOWED_CHATS = cfg.allowed_chats
+    FIREFLY_URL = cfg.firefly_url
+    FIREFLY_TOKEN = cfg.firefly_token
+    ASSET_ID = cfg.asset_id
+    ASSET_ACCOUNTS = cfg.asset_accounts
+    CURRENCY = cfg.currency
+    RULE_GROUP_TITLE = cfg.rule_group_title
+    GEMINI_API_KEY = cfg.gemini_api_key
+    GEMINI_MODEL = cfg.gemini_model or DEFAULT_GEMINI_MODEL
+    LOCAL_LEDGER_CSV = cfg.local_ledger_csv
+
+    client = FireflyClient(FIREFLY_URL, FIREFLY_TOKEN)
+    ledger = Ledger(LOCAL_LEDGER_CSV)
+
+    _validate_asset_accounts()
+
+    start_background_sync_worker(
+        ledger=ledger,
+        firefly=client,
+        asset_id=ASSET_ID,
+        asset_accounts=ASSET_ACCOUNTS,
+        currency=CURRENCY,
+        interval_seconds=300,
+    )
 
 
 HELP = (
@@ -114,11 +152,12 @@ HELP = (
     "  /aplicar_reglas                    - reaplica reglas a tx existentes\n"
     "  /deshacer                         - borra la ultima entrada del ledger y de Firefly\n"
     "  /estado                           - salud basica del bot\n"
+    "  /saldo [cuenta]                   - saldo actual de tus cuentas en Firefly\n"
     "  /ultimos [n]                      - ultimas entradas del ledger local\n"
     "  /buscar <texto>                   - busca en el ledger local\n"
     "  /retry                            - reintenta sync de entradas pendientes con Firefly\n"
     "\n"
-    "Adjunta un CSV de Mercado Pago (statement o Date,Description,Amount,External_ID) "
+    "Adjunta un CSV o JSON de Mercado Pago (resumen JSON, statement CSV o Date,Description,Amount,External_ID) "
     "y lo importo a Firefly.\n"
     "\n"
     "Tambien podes escribir texto libre para registrar un gasto rapido:\n"
@@ -158,13 +197,8 @@ def _is_allowed(update: Update) -> bool:
     return chat_id in ALLOWED_CHATS
 
 
-async def _guard(update: Update) -> bool:
+async def _check_rate_limit(update: Update) -> bool:
     chat = update.effective_chat
-    if not _is_allowed(update):
-        log.warning("Chat no autorizado: %s", chat.id if chat else "?")
-        if update.message:
-            await update.message.reply_text("Chat no autorizado.")
-        return False
     if chat:
         now = time.monotonic()
         if now - _last_call.get(chat.id, 0.0) < _RATE_LIMIT_S:
@@ -175,6 +209,16 @@ async def _guard(update: Update) -> bool:
     return True
 
 
+async def _guard(update: Update) -> bool:
+    chat = update.effective_chat
+    if not _is_allowed(update):
+        log.warning("Chat no autorizado: %s", chat.id if chat else "?")
+        if update.message:
+            await update.message.reply_text("Chat no autorizado.")
+        return False
+    return await _check_rate_limit(update)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update):
         return
@@ -182,7 +226,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await _guard(update):
+    if ALLOWED_CHATS and not _is_allowed(update):
+        log.warning("Chat no autorizado en /id: %s", update.effective_chat.id if update.effective_chat else "?")
+        if update.message:
+            await update.message.reply_text("Chat no autorizado.")
+        return
+    if not await _check_rate_limit(update):
         return
     chat = update.effective_chat
     user = update.effective_user
@@ -309,6 +358,83 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("\n".join(lines))
 
 
+def _format_balances(accounts: list[dict], *, default_currency: str = "ARS") -> str:
+    """Formatea saldos de cuentas asset de Firefly agrupando totales por moneda."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    from money_utils import cents_to_display
+
+    active = [
+        a for a in accounts
+        if a.get("attributes", {}).get("active", True) is not False
+    ]
+    if not active:
+        return "No hay cuentas asset activas en Firefly."
+
+    lines = ["Saldos actuales:"]
+    totals_by_currency: dict[str, int] = {}
+    counts_by_currency: dict[str, int] = {}
+
+    for acc in active:
+        attrs = acc.get("attributes") or {}
+        name = (attrs.get("name") or f"Cuenta #{acc.get('id', '?')}").strip()
+        curr = (attrs.get("currency_code") or default_currency or "ARS").strip().upper()
+        raw_bal = attrs.get("current_balance", "0")
+        try:
+            dec = Decimal(str(raw_bal))
+            cents = int((dec * Decimal(100)).to_integral_value(rounding=ROUND_HALF_UP))
+        except (InvalidOperation, ValueError, TypeError):
+            cents = 0
+        lines.append(f"- {name}: {cents_to_display(cents, curr)}")
+        totals_by_currency[curr] = totals_by_currency.get(curr, 0) + cents
+        counts_by_currency[curr] = counts_by_currency.get(curr, 0) + 1
+
+    if any(c > 1 for c in counts_by_currency.values()) or len(totals_by_currency) > 1:
+        lines.append("")
+        for curr in sorted(totals_by_currency):
+            lines.append(f"Total {curr}: {cents_to_display(totals_by_currency[curr], curr)}")
+
+    return "\n".join(lines)
+
+
+async def cmd_saldo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _guard(update):
+        return
+    query_account = " ".join(context.args or []).strip()
+    try:
+        if query_account:
+            from nl_expense import resolve_asset_account_id
+
+            named_accounts = {k: v for k, v in ASSET_ACCOUNTS.items() if k != "default"}
+            target_id = resolve_asset_account_id(
+                query_account,
+                named_accounts,
+                default_asset_id=0,
+            )
+            if target_id > 0:
+                acc = await asyncio.to_thread(client.get_account, target_id)
+                accounts = [acc] if acc else []
+            else:
+                all_accs = await asyncio.to_thread(client.list_asset_accounts)
+                needle = query_account.lower()
+                accounts = [
+                    a for a in all_accs
+                    if needle in (a.get("attributes", {}).get("name") or "").lower()
+                ]
+            if not accounts:
+                await update.message.reply_text(
+                    f"No encontre ninguna cuenta que coincida con '{query_account}'."
+                )
+                return
+        else:
+            accounts = await asyncio.to_thread(client.list_asset_accounts)
+    except FireflyError as e:
+        await update.message.reply_text(f"Error consultando saldo en Firefly: {e}")
+        return
+
+    text = _format_balances(accounts, default_currency=CURRENCY)
+    await update.message.reply_text(_pre(text), parse_mode="HTML")
+
+
 async def cmd_ultimos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update):
         return
@@ -345,31 +471,36 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not doc:
         return
 
-    name = doc.file_name or "archivo"
-    if not name.lower().endswith(".csv"):
-        await msg.reply_text(f"`{name}` no es un .csv.", parse_mode="Markdown")
+    raw_name = doc.file_name or "archivo"
+    name = Path(raw_name).name or "archivo"
+    lower_name = name.lower()
+    if not (lower_name.endswith(".csv") or lower_name.endswith(".json")):
+        await msg.reply_text(f"{_code(name)} no es un .csv ni .json.", parse_mode="HTML")
         return
 
+    is_json = lower_name.endswith(".json")
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
-    await msg.reply_text(f"Recibi `{name}`. Procesando...", parse_mode="Markdown")
+    await msg.reply_text(f"Recibi {_code(name)}. Procesando...", parse_mode="HTML")
 
     with tempfile.TemporaryDirectory() as td:
         target = Path(td) / name
         f = await doc.get_file()
         await f.download_to_drive(custom_path=str(target))
-        log.info("CSV %s (%.1f KB)", target, target.stat().st_size / 1024)
+        log.info("%s %s (%.1f KB)", "JSON" if is_json else "CSV", target, target.stat().st_size / 1024)
 
         try:
+            importer = import_mp_json_file if is_json else import_csv_file
             result = await asyncio.to_thread(
-                import_csv_file,
+                importer,
                 str(target),
                 client=client,
                 asset_id=ASSET_ID,
+                asset_accounts=ASSET_ACCOUNTS,
                 currency=CURRENCY,
                 ledger=ledger,
             )
         except ValueError as e:
-            await msg.reply_text(f"CSV invalido: {e}")
+            await msg.reply_text(f"Archivo invalido: {e}")
             return
         except Exception as e:
             log.exception("Error importando")
@@ -379,7 +510,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     summary = result.summary()
     await asyncio.to_thread(
         ledger.record_operation,
-        "import_csv",
+        "import_mp_json" if is_json else "import_csv",
         status="ok" if result.errors == 0 else "partial",
         message=summary,
         chat_id=msg.chat_id,
@@ -387,7 +518,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         username=(update.effective_user.username or "") if update.effective_user else "",
     )
     log.info("Resultado:\n%s", summary)
-    await msg.reply_text(f"```\n{summary}\n```", parse_mode="Markdown")
+    await msg.reply_text(_pre(summary), parse_mode="HTML")
 
     if GEMINI_API_KEY and result.created > 0:
         await msg.reply_text("Corriendo IA sobre las pendientes...")
@@ -402,7 +533,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             log.exception("Gemini fallo")
             await msg.reply_text(f"Gemini error: {e}")
             return
-        await msg.reply_text(f"```\n{ai.summary()}\n```", parse_mode="Markdown")
+        await msg.reply_text(_pre(ai.summary()), parse_mode="HTML")
 
 
 async def cmd_categorizar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -420,7 +551,7 @@ async def cmd_categorizar(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         log.exception("Gemini fallo")
         await update.message.reply_text(f"Error: {e}")
         return
-    await update.message.reply_text(f"```\n{ai.summary()}\n```", parse_mode="Markdown")
+    await update.message.reply_text(_pre(ai.summary()), parse_mode="HTML")
 
 
 async def cmd_aplicar_reglas(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -499,9 +630,8 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 ]
             )
             await update.message.reply_text(
-                "Necesito confirmacion antes de guardar:\n"
-                f"```\n{preview}\n```",
-                parse_mode="Markdown",
+                "Necesito confirmacion antes de guardar:\n" + _pre(preview),
+                parse_mode="HTML",
                 reply_markup=keyboard,
             )
             return
@@ -514,8 +644,8 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 results.append(result)
                 await _record_operation_for_update(update, result)
             await update.message.reply_text(
-                "```\n" + "\n\n".join(r.summary() for r in results) + "\n```",
-                parse_mode="Markdown",
+                _pre("\n\n".join(r.summary() for r in results)),
+                parse_mode="HTML",
             )
             return
 
@@ -560,7 +690,7 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"Error: {e}")
         return
 
-    await update.message.reply_text(f"```\n{result.summary()}\n```", parse_mode="Markdown")
+    await update.message.reply_text(_pre(result.summary()), parse_mode="HTML")
 
 
 async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -635,6 +765,7 @@ async def cmd_retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
+    _init_runtime()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -647,6 +778,7 @@ def main() -> None:
     app.add_handler(CommandHandler("aplicar_reglas", cmd_aplicar_reglas))
     app.add_handler(CommandHandler("deshacer", cmd_deshacer))
     app.add_handler(CommandHandler("estado", cmd_estado))
+    app.add_handler(CommandHandler("saldo", cmd_saldo))
     app.add_handler(CommandHandler("ultimos", cmd_ultimos))
     app.add_handler(CommandHandler("buscar", cmd_buscar))
     app.add_handler(CommandHandler("retry", cmd_retry))
@@ -661,6 +793,9 @@ def main() -> None:
 
 async def on_cat_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    if not _is_allowed(update):
+        await query.answer("Chat no autorizado.", show_alert=True)
+        return
     await query.answer()
     data = query.data or ""
     pending = context.chat_data.pop("pending_nl", None)
@@ -701,11 +836,14 @@ async def on_cat_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.edit_message_text(f"Error: {e}")
         return
 
-    await query.edit_message_text(f"```\n{result.summary()}\n```", parse_mode="Markdown")
+    await query.edit_message_text(_pre(result.summary()), parse_mode="HTML")
 
 
 async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    if not _is_allowed(update):
+        await query.answer("Chat no autorizado.", show_alert=True)
+        return
     await query.answer()
     data = query.data or ""
     pending = context.chat_data.pop("pending_nl_confirm", None)
@@ -741,8 +879,8 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.edit_message_text(f"Error: {e}")
         return
     await query.edit_message_text(
-        "```\n" + "\n\n".join(r.summary() for r in results) + "\n```",
-        parse_mode="Markdown",
+        _pre("\n\n".join(r.summary() for r in results)),
+        parse_mode="HTML",
     )
 
 

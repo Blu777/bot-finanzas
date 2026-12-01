@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 
 def parse_amount_to_cents(raw: str) -> int | None:
-    """Parse user input (e.g., '15.5k', '1.250,50', '$100.50') to integer cents.
+    """Parse user input (e.g., '15.5k', '1.250,50', '$100.50', '100.50 USD') to integer cents.
     
     Returns None if parsing fails.
     """
@@ -19,47 +19,56 @@ def parse_amount_to_cents(raw: str) -> int | None:
     
     s = raw.strip().lower()
     
-    # Extract multiplier suffix
+    # Remove currency tokens and symbols cleanly before parsing numbers
+    s = re.sub(r"\b(?:u\$s|us\$|usd|ars|pesos?|d[oó]lares?)\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:u\$s|us\$|[$€£¥])", "", s, flags=re.IGNORECASE)
+    s = s.strip()
+    if not s:
+        return None
+
+    # Extract optional multiplier suffix
     multiplier = 1
-    if s.endswith('k') or s.endswith('luca') or s.endswith('lucas'):
-        multiplier = 1_000
-        s = s.rstrip('kas').rstrip('luc')
-    elif s.endswith('palo') or s.endswith('palos'):
-        multiplier = 1_000_000
-        s = s.rstrip('s').rstrip('palo')
-    elif s.endswith('mil'):
-        multiplier = 1_000
-        s = s[:-3]
-    
-    # Remove currency symbols and whitespace
-    s = re.sub(r'[\s$€£¥u\s]', '', s)
-    
-    # Handle comma vs dot decimal separators
-    # Strategy: if both present, comma is usually decimal in AR locale
-    if ',' in s and '.' in s:
-        # 1.250,50 -> 1250.50 (comma is decimal)
-        if s.rfind(',') > s.rfind('.'):
-            s = s.replace('.', '').replace(',', '.')
+    mult_match = re.search(r"\s*(palos?|lucas?|mil|k)$", s)
+    if mult_match:
+        suffix = mult_match.group(1)
+        if suffix in {"palo", "palos"}:
+            multiplier = 1_000_000
         else:
-            # 1,250.50 -> 1250.50 (dot is decimal)
-            s = s.replace(',', '')
-    elif ',' in s:
-        # Could be decimal or thousand separator
-        # If last comma has 2 digits after -> decimal
-        parts = s.split(',')
-        if len(parts[-1]) == 2 and parts[-1].isdigit():
-            s = s.replace(',', '.')
+            multiplier = 1_000
+        s = s[: mult_match.start()].strip()
+
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+
+    sign_prefix = ""
+    if s[0] in "+-":
+        sign_prefix = s[0]
+        s = s[1:]
+    if not s:
+        return None
+
+    # Handle comma vs dot decimal/thousands separators
+    if "," in s and "." in s:
+        # 1.250,50 -> 1250.50 (comma is decimal); 1,250.50 -> 1250.50 (dot is decimal)
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
         else:
-            s = s.replace(',', '')
-    
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if multiplier == 1 and len(parts[-1]) == 3 and all(p.isdigit() for p in parts) and parts[0] != "0":
+            s = "".join(parts)
+        else:
+            s = s.replace(",", ".")
+    elif "." in s:
+        parts = s.split(".")
+        if multiplier == 1 and len(parts[-1]) == 3 and all(p.isdigit() for p in parts) and parts[0] != "0":
+            s = "".join(parts)
+
     try:
-        decimal_val = Decimal(s)
-        if decimal_val < 0:
-            # Handle negative - multiply first, then negate
-            cents = int((decimal_val * 100 * multiplier).to_integral_value(rounding=ROUND_HALF_UP))
-        else:
-            cents = int((decimal_val * 100 * multiplier).to_integral_value(rounding=ROUND_HALF_UP))
-        return cents
+        decimal_val = Decimal(f"{sign_prefix}{s}")
+        return int((decimal_val * 100 * multiplier).to_integral_value(rounding=ROUND_HALF_UP))
     except (InvalidOperation, ValueError):
         return None
 

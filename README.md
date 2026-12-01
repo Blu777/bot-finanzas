@@ -3,10 +3,10 @@
 Bot de Telegram para registrar movimientos financieros en Firefly III desde:
 
 - **Mensajes en lenguaje natural**: `gasté 15k en sushi`, `uber 12 lucas`, `me entraron 300 usd`.
-- **CSV de Mercado Pago**: importación a Firefly con control de duplicados.
-- **Categorización asistida por Gemini**: clasificación de transacciones pendientes y fallback del parser.
+- **Resúmenes de Mercado Pago (CSV y JSON)**: importación a Firefly y Ledger SQLite con deduplicación por `operation_id`, reglas determinísticas y separación de flujos no operativos.
+- **Categorización asistida por Gemini**: clasificación de transacciones pendientes (solo las no cubiertas por reglas determinísticas) y fallback del parser.
 
-Versión actual del bot: **1.4**.
+Versión actual del bot: **1.5**.
 
 ## Funcionalidades
 
@@ -44,6 +44,9 @@ Versión actual del bot: **1.4**.
 │   ├── firefly_client.py
 │   ├── firefly_import.py
 │   ├── gemini_categorizer.py
+│   ├── import_mp_json.py
+│   ├── money_utils.py
+│   ├── mp_classifier.py
 │   ├── nl_expense.py
 │   ├── retry_utils.py
 │   └── seed_rules.py
@@ -65,7 +68,7 @@ Configurar estas variables en Docker/TrueNAS:
 | `CURRENCY` | No | Moneda default. Default: `ARS`. |
 | `RULE_GROUP_TITLE` | No | Grupo de reglas Firefly. Default: `mp-bot`. |
 | `GEMINI_API_KEY` | No | API key de Gemini para fallback/categorización. |
-| `GEMINI_MODEL` | No | Modelo Gemini. Default: `gemini-2.0-flash-lite`. |
+| `GEMINI_MODEL` | No | Modelo Gemini. Default: `gemini-2.5-flash-lite`. |
 | `LOCAL_LEDGER_CSV` | No | Ruta del ledger. Si termina en `.csv`, usa SQLite equivalente. Default: `/data/ledger.csv`. |
 
 ## Seguridad
@@ -122,6 +125,7 @@ Los casos de cuotas requieren confirmación para evitar registrar mal el gasto.
 /version             versión del bot
 /id                  muestra chat_id
 /estado              salud/configuración básica
+/saldo [cuenta]      saldo actual de tus cuentas en Firefly
 /categorias          lista categorías Firefly
 /reglas              lista reglas creadas por el bot
 /aprender kw => cat  crea regla keyword -> categoría
@@ -156,14 +160,23 @@ docker build -t mp-sync:local ./mp-sync
 docker logs -f mp_sync
 ```
 
-## Importación CSV Mercado Pago
+## Importación de resúmenes de Mercado Pago (CSV / JSON)
 
-Adjuntar un CSV al bot. Soporta:
+Adjuntar un `.csv` o `.json` al bot. Soporta:
 
-- Formato canónico: `Date`, `Description`, `Amount`, `External_ID`.
-- Statement de Mercado Pago con columnas compatibles.
+- **Resumen JSON de Mercado Pago** (`movimientos` con `operation_id`, `fecha`, `descripcion_original`, `monto`, `cuenta_origen`).
+- **CSV canónico**: `Date`, `Description`, `Amount`, `External_ID`.
+- **CSV statement de Mercado Pago**: `RELEASE_DATE`, `TRANSACTION_TYPE`, `REFERENCE_ID`, `TRANSACTION_NET_AMOUNT`.
 
-El importador consulta `external_id` en Firefly para evitar duplicados.
+El importador deduplica por `operation_id` (en SQLite y como `external_id = mp-<operation_id>` en Firefly), aplica primero reglas determinísticas y separación de flujos no operativos (`es_gasto_operativo = false`), y delega a Gemini solo los movimientos sin match.
+
+### Carga batch por CLI
+
+```bash
+python mp-sync/import_mp_json.py movimientos_mp_noviembre_2026.json --local-only --ledger ./data/ledger.sqlite
+```
+
+Omitir `--local-only` cuando `FIREFLY_URL`, `FIREFLY_PERSONAL_TOKEN` y `FIREFLY_ASSET_ACCOUNT_ID` estén configuradas para sincronizar también con Firefly III.
 
 ## Desarrollo local
 

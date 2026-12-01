@@ -21,7 +21,6 @@ log = logging.getLogger("seed")
 # (palabra_clave, Categoria)
 SEED: list[tuple[str, str]] = [
     # Supermercado
-    ("carrefour", "Supermercado"),
     ("coto", "Supermercado"),
     ("disco", "Supermercado"),
     ("jumbo", "Supermercado"),
@@ -31,7 +30,6 @@ SEED: list[tuple[str, str]] = [
     ("chango mas", "Supermercado"),
     ("changomas", "Supermercado"),
     # Transporte
-    ("sube", "Transporte"),
     ("uber", "Transporte"),
     ("cabify", "Transporte"),
     ("didi", "Transporte"),
@@ -59,12 +57,13 @@ SEED: list[tuple[str, str]] = [
     ("hestia", "Comida Trabajo"),
     ("toldito", "Comida Trabajo"),
     # Servicios / suscripciones
-    ("netflix", "Suscripciones"),
-    ("spotify", "Suscripciones"),
-    ("disney", "Suscripciones"),
-    ("hbo", "Suscripciones"),
-    ("youtube premium", "Suscripciones"),
-    ("Dlocal Argentina SA", "Transporte"),  # en este caso siempre es Didi (procesado via dLocal)
+    ("netflix", "Servicios y Suscripciones"),
+    ("spotify", "Servicios y Suscripciones"),
+    ("disney", "Servicios y Suscripciones"),
+    ("hbo", "Servicios y Suscripciones"),
+    ("youtube premium", "Servicios y Suscripciones"),
+    ("tuenti", "Servicios y Suscripciones"),
+    ("dlocal argentina sa", "Servicios y Suscripciones"),
     # Servicios publicos
     ("edesur", "Servicios publicos"),
     ("edenor", "Servicios publicos"),
@@ -76,24 +75,29 @@ SEED: list[tuple[str, str]] = [
     ("movistar", "Servicios publicos"),
     ("telecentro", "Servicios publicos"),
     ("flow", "Servicios publicos"),
-    # Inversiones
-    ("rendimientos", "Inversiones"),
-    ("rendimiento", "Inversiones"),
-    # Transferencias (suelen ser P2P)
-    ("transferencia recibida", "Transferencias"),
-    ("transferencia enviada", "Transferencias"),
+    # Inversiones y rendimientos
+    ("rendimientos", "Rendimientos"),
+    ("rendimiento", "Rendimientos"),
+    ("venta de dólar mep", "Inversiones"),
+    ("venta de dolar mep", "Inversiones"),
+    # Transferencias P2P (fallback; los overrides especificos van despues)
+    ("transferencia recibida", "Ingresos / Reembolsos"),
+    ("transferencia enviada", "Transferencias a Terceros"),
     # Pagos / creditos
     ("creditos de mercado pago", "Prestamos"),
     ("pago de cuota", "Prestamos"),
     # Movimientos internos MP (saldo reservado <-> disponible)
-    ("dinero reservado", "Movimientos internos"),
-    ("dinero retirado", "Movimientos internos"),
-    ("dinero devuelto", "Movimientos internos"),
-    ("dinero disponible", "Movimientos internos"),
+    ("dinero reservado pc", "Reserva / Cuenta Propia"),
+    ("dinero retirado pc", "Reserva / Cuenta Propia"),
+    ("dinero reservado", "Reserva / Cuenta Propia"),
+    ("dinero retirado", "Reserva / Cuenta Propia"),
+    ("dinero devuelto", "Reserva / Cuenta Propia"),
+    ("dinero disponible", "Reserva / Cuenta Propia"),
     # Regalos
     ("regalo", "Regalos"),
     ("flores", "Regalos"),
-    # Salud
+    # Salud y Farmacia
+    ("farmacity", "Salud y Farmacia"),
     ("prepaga", "Salud"),
     ("obra social", "Salud"),
     ("osde", "Salud"),
@@ -106,10 +110,29 @@ SEED: list[tuple[str, str]] = [
     ("zara", "Ropa"),
     ("adidas", "Ropa"),
     ("nike", "Ropa"),
-    # Overrides de personas conocidas (deben ir DESPUES de "transferencia ..."
-    # para que set_category sobreescriba al de Transferencias).
-    ("paloma", "Supermercado"),  # super chino del barrio
-    ("tina pulvirenti", "Alquiler+Expensas"),
+    # Overrides deterministicos de comercios, contactos y flujos no operativos
+    # (deben ir DESPUES de "transferencia ..." para sobreescribir el fallback P2P).
+    ("bull market brokers sa", "Inversiones"),
+    ("tiago natale", "Reserva / Cuenta Propia"),
+    ("natale tiago", "Reserva / Cuenta Propia"),
+    ("tiago, natale", "Reserva / Cuenta Propia"),
+    ("pulvirenti tina", "Vivienda"),
+    ("pablo hugo rinaldi", "Música"),
+    ("hector emilio velandia mendoza", "Música"),
+    ("pablo gabriel goldberg", "Entrenamiento y Deporte"),
+    ("el mirador padel", "Entrenamiento y Deporte"),
+    ("ruizyroca", "Perfumería y Cuidado Personal"),
+    ("paloma", "Alimentos y Almacén"),
+    ("mv pasteleria", "Alimentos y Gastronomía"),
+    ("rincón natural", "Alimentos y Almacén"),
+    ("rincon natural", "Alimentos y Almacén"),
+    ("supermercado", "Alimentos y Almacén"),
+    ("carrefour", "Alimentos y Almacén"),
+    ("dall italia", "Alimentos y Gastronomía"),
+    ("portico heladeria", "Alimentos y Gastronomía"),
+    ("sube", "Transporte"),
+    ("emova subte", "Transporte"),
+    ("ns-medrano", "Comercios y Varios"),
 ]
 
 

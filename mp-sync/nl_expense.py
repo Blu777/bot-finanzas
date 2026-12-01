@@ -439,6 +439,11 @@ def _canonical_category(description: str, categories: list[str]) -> str:
     if not categories:
         return ""
     by_lower = {c.lower(): c for c in categories}
+    from mp_classifier import classify_mp_movement
+
+    mp_cls = classify_mp_movement(description)
+    if mp_cls.categoria and mp_cls.categoria.lower() in by_lower:
+        return by_lower[mp_cls.categoria.lower()]
     desc_norm = _strip_accents(description.lower())
     for cat in categories:
         cat_norm = _strip_accents(cat.lower())
@@ -453,19 +458,10 @@ def _canonical_category(description: str, categories: list[str]) -> str:
 
 
 def _strip_account_alias(desc: str, alias: str) -> str:
-    """Elimina el alias de cuenta de la descripcion (case/accent-insensitive, palabra completa)."""
+    """Elimina el alias de cuenta de la descripcion (case-insensitive, palabra completa)."""
     if not alias:
         return desc
-    pattern = rf"\b{re.escape(_strip_accents(alias))}\b"
-    cleaned = re.sub(pattern, " ", _strip_accents(desc), flags=re.IGNORECASE)
-    # reconstruir con casing original usando posiciones
-    # mas simple: aplicar el patron directamente sobre desc con acento-strip solo en el patron
-    cleaned = re.sub(
-        rf"(?i)\b{re.escape(alias)}\b", " ", desc
-    )
-    # fallback sin acentos
-    if alias.lower() in desc.lower():
-        cleaned = re.sub(rf"(?i)\b{re.escape(alias)}\b", " ", desc)
+    cleaned = re.sub(rf"(?i)\b{re.escape(alias)}\b", " ", desc)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -778,12 +774,17 @@ class LedgerRow:
     account_dest: str = ""
     tx_type: str = "gasto"
     currency: str = "ARS"
-    source: str = "bot"          # "manual" | "bot"
+    source: str = "bot"          # "manual" | "bot" | "import_mp_json" | "import_csv"
     firefly_id: str = ""
     _row_index: int = -1         # id interno en SQLite
     tx_fingerprint: str = ""     # Unique constraint for duplicate prevention
     idempotency_key: str = ""    # For external API idempotency
-    sync_status: str = "pending" # "pending" | "synced" | "failed"
+    sync_status: str = "pending" # "pending" | "synced" | "failed" | "local_only"
+    operation_id: str = ""
+    tipo_flujo: str = ""
+    etiqueta_normalizada: str = ""
+    es_gasto_operativo: bool = True
+    saldo_posterior_cents: int | None = None
     
     @property
     def amount(self) -> float:
@@ -896,6 +897,8 @@ def resolve_asset_account_id(
     for alias, account_id in normalized.items():
         if alias and (alias in needle or needle in alias):
             return account_id
+    if "mercado pago" in needle and "mp" in normalized:
+        return normalized["mp"]
     return default_id
 
 
@@ -936,7 +939,20 @@ _MIGRATIONS: list[tuple[int, str, str]] = [
         "index on sync_status for efficient unsynced queries",
         "CREATE INDEX IF NOT EXISTS idx_ledger_sync_status ON ledger_entries(sync_status)",
     ),
+    (
+        8,
+        "unique index on operation_id for Mercado Pago deduplication",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_operation_id ON ledger_entries(operation_id) WHERE operation_id IS NOT NULL AND operation_id != ''",
+    ),
 ]
+
+
+_LEDGER_SELECT_COLS = (
+    "id, date, description, amount, amount_cents, category, account, "
+    "account_dest, currency, tx_type, source, firefly_id, "
+    "tx_fingerprint, idempotency_key, sync_status, "
+    "operation_id, tipo_flujo, etiqueta_normalizada, es_gasto_operativo, saldo_posterior_cents"
+)
 
 
 def _apply_pending_migrations(conn: sqlite3.Connection) -> None:
@@ -1027,6 +1043,11 @@ class Ledger:
             self._ensure_column(conn, "ledger_entries", "tx_fingerprint", "TEXT")
             self._ensure_column(conn, "ledger_entries", "idempotency_key", "TEXT")
             self._ensure_column(conn, "ledger_entries", "sync_status", "TEXT DEFAULT 'pending'")
+            self._ensure_column(conn, "ledger_entries", "operation_id", "TEXT")
+            self._ensure_column(conn, "ledger_entries", "tipo_flujo", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "ledger_entries", "etiqueta_normalizada", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "ledger_entries", "es_gasto_operativo", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "ledger_entries", "saldo_posterior_cents", "INTEGER")
             # Legacy index (kept for compatibility)
             conn.execute(
                 """
@@ -1127,22 +1148,35 @@ class Ledger:
     def _backfill_fingerprints(self, conn: sqlite3.Connection) -> None:
         """Backfill fingerprints using Python (ensures consistency with runtime)."""
         from money_utils import generate_fingerprint
-        
+
+        existing_fps = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT tx_fingerprint FROM ledger_entries WHERE tx_fingerprint IS NOT NULL AND tx_fingerprint != ''"
+            ).fetchall()
+        }
         rows = conn.execute(
-            "SELECT id, date, amount_cents, description FROM ledger_entries WHERE tx_fingerprint IS NULL OR tx_fingerprint = ''"
+            "SELECT id, date, amount_cents, description, operation_id FROM ledger_entries WHERE tx_fingerprint IS NULL OR tx_fingerprint = ''"
         ).fetchall()
-        
+
         for row in rows:
-            fingerprint = generate_fingerprint(
-                row["date"] or "",
-                row["amount_cents"] or 0,
-                row["description"] or ""
-            )
+            op_id = (row["operation_id"] or "").strip()
+            if op_id:
+                fingerprint = f"op|{op_id}"
+            else:
+                fingerprint = generate_fingerprint(
+                    row["date"] or "",
+                    row["amount_cents"] or 0,
+                    row["description"] or "",
+                )
+            if fingerprint in existing_fps:
+                fingerprint = f"{fingerprint}|legacy#{row['id']}"
+            existing_fps.add(fingerprint)
             conn.execute(
                 "UPDATE ledger_entries SET tx_fingerprint = ? WHERE id = ?",
-                (fingerprint, row["id"])
+                (fingerprint, row["id"]),
             )
-        
+
         if rows:
             log.info("Backfilled fingerprints for %d rows", len(rows))
 
@@ -1210,6 +1244,11 @@ class Ledger:
             tx_fingerprint=(row["tx_fingerprint"] or "").strip(),
             idempotency_key=(row["idempotency_key"] or "").strip(),
             sync_status=(row["sync_status"] or "pending").strip(),
+            operation_id=(row["operation_id"] or "").strip(),
+            tipo_flujo=(row["tipo_flujo"] or "").strip(),
+            etiqueta_normalizada=(row["etiqueta_normalizada"] or "").strip(),
+            es_gasto_operativo=bool(row["es_gasto_operativo"]) if row["es_gasto_operativo"] is not None else True,
+            saldo_posterior_cents=row["saldo_posterior_cents"],
         )
 
     def _migrate_legacy_csv(self) -> None:
@@ -1287,10 +1326,8 @@ class Ledger:
         """Retorna entradas pendientes de sync: sync_status is 'pending' or 'failed'."""
         with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key, sync_status
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 WHERE sync_status IN ('pending', 'failed')
                 ORDER BY id DESC
@@ -1309,23 +1346,21 @@ class Ledger:
         currency: str = "ARS",
         limit: int = 50,
     ) -> tuple[int, int]:
-        """Reintenta sincronizar con Firefly las entradas pending (solo 'pending', no 'failed').
+        """Reintenta sincronizar con Firefly las entradas pending y failed.
 
-        Solo reintenta entradas con sync_status='pending' para evitar duplicados
-        en Firefly (una entrada 'failed' podria haber sido creada en Firefly
-        pero la respuesta se perdio).
+        Para entradas en estado 'failed', verifica primero via external_id
+        si ya existen en Firefly para evitar duplicados cuando se perdio una respuesta.
 
         Retorna (ok, failed).
         """
-        # Solo reintentar entradas 'pending', no 'failed'
+        from money_utils import generate_idempotency_key
+
         with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account,
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key, sync_status
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
-                WHERE sync_status = 'pending'
+                WHERE sync_status IN ('pending', 'failed')
                 ORDER BY id
                 LIMIT ?
                 """,
@@ -1337,6 +1372,22 @@ class Ledger:
         failed = 0
         for row in to_retry:
             try:
+                if row.sync_status == "failed":
+                    op_id = (row.operation_id or "").strip()
+                    ext_id = (
+                        f"mp-{op_id}"
+                        if op_id
+                        else (
+                            row.idempotency_key
+                            or generate_idempotency_key(row.date, row.amount_cents, row.description)
+                        )
+                    )
+                    if ext_id and firefly.transaction_exists(ext_id):
+                        self.update_row(row._row_index, sync_status="synced")
+                        log.info("retry_sync recovered existing tx in Firefly: entry #%d (ext=%s)", row._row_index, ext_id)
+                        ok += 1
+                        continue
+
                 fid = _push_firefly(
                     row,
                     firefly=firefly,
@@ -1344,8 +1395,12 @@ class Ledger:
                     asset_accounts=asset_accounts,
                     currency=row.currency or currency,
                 )
-                self.update_row(row._row_index, firefly_id=fid, sync_status="synced")
-                log.info("retry_sync ok: entry #%d -> firefly#%s", row._row_index, fid)
+                if fid == "local_only":
+                    self.update_row(row._row_index, sync_status="local_only")
+                    log.info("retry_sync local_only: entry #%d (%s)", row._row_index, row.tipo_flujo or row.tx_type)
+                else:
+                    self.update_row(row._row_index, firefly_id=fid, sync_status="synced")
+                    log.info("retry_sync ok: entry #%d -> firefly#%s", row._row_index, fid)
                 ok += 1
             except FireflyError as e:
                 self.update_row(row._row_index, sync_status="failed")
@@ -1356,10 +1411,8 @@ class Ledger:
     def recent_entries(self, limit: int = 5) -> list[LedgerRow]:
         with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key, sync_status
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 ORDER BY id DESC
                 LIMIT ?
@@ -1372,16 +1425,18 @@ class Ledger:
         needle = f"%{_like_escape(term.strip())}%"
         with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key, sync_status
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
-                WHERE description LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR firefly_id LIKE ? ESCAPE '\\'
+                WHERE description LIKE ? ESCAPE '\\'
+                   OR category LIKE ? ESCAPE '\\'
+                   OR firefly_id LIKE ? ESCAPE '\\'
+                   OR operation_id LIKE ? ESCAPE '\\'
+                   OR etiqueta_normalizada LIKE ? ESCAPE '\\'
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (needle, needle, needle, max(1, min(limit, 30))),
+                (needle, needle, needle, needle, needle, max(1, min(limit, 30))),
             ).fetchall()
         return [self._row_to_ledger_row(row) for row in rows]
 
@@ -1506,10 +1561,8 @@ class Ledger:
         out: list[LedgerRow] = []
         with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 ORDER BY id
                 """
@@ -1517,6 +1570,23 @@ class Ledger:
             for row in rows:
                 out.append(self._row_to_ledger_row(row))
         return out
+
+    def find_by_operation_id(self, operation_id: str) -> LedgerRow | None:
+        """Busca un movimiento por su operation_id unico (Mercado Pago)."""
+        op_id = (operation_id or "").strip()
+        if not op_id:
+            return None
+        with self._db() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
+                FROM ledger_entries
+                WHERE operation_id = ?
+                LIMIT 1
+                """,
+                (op_id,),
+            ).fetchone()
+        return self._row_to_ledger_row(row) if row is not None else None
 
     def find_match(
         self,
@@ -1539,10 +1609,8 @@ class Ledger:
         with self._db() as conn:
             # Use amount_cents with exact integer comparison
             rows = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 WHERE (amount_cents = ? OR (amount_cents IS NULL AND CAST(ROUND(amount * 100) AS INTEGER) = ?))
                   AND date BETWEEN ? AND ?
@@ -1575,25 +1643,32 @@ class Ledger:
         return candidates[0][1]
 
     def append(self, row: LedgerRow) -> tuple[int, bool]:
-        """Atomic insert with duplicate prevention via fingerprint.
+        """Atomic insert with duplicate prevention via operation_id or fingerprint.
         
         Returns: (row_id, was_inserted) - was_inserted is False if duplicate
         """
         from money_utils import generate_fingerprint, generate_idempotency_key
-        
-        # Generate fingerprint for duplicate detection
-        fingerprint = generate_fingerprint(row.date, row.amount_cents, row.description)
-        idempotency_key = generate_idempotency_key(row.date, row.amount_cents, row.description)
-        
+
+        op_id = (row.operation_id or "").strip()
+        if op_id:
+            fingerprint = f"op|{op_id}"
+            idempotency_key = f"mp-{op_id}"
+            op_id_db: str | None = op_id
+        else:
+            fingerprint = generate_fingerprint(row.date, row.amount_cents, row.description)
+            idempotency_key = generate_idempotency_key(row.date, row.amount_cents, row.description)
+            op_id_db = None
+
         with self._db() as conn:
-            # Use INSERT OR IGNORE with fingerprint as unique constraint
+            # Use INSERT OR IGNORE with operation_id and fingerprint as unique constraints
             # This eliminates the race condition in check-then-insert
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO ledger_entries
                 (date, description, amount, amount_cents, category, account, account_dest, 
-                 currency, tx_type, source, firefly_id, tx_fingerprint, idempotency_key, sync_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 currency, tx_type, source, firefly_id, tx_fingerprint, idempotency_key, sync_status,
+                 operation_id, tipo_flujo, etiqueta_normalizada, es_gasto_operativo, saldo_posterior_cents)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row.date,
@@ -1610,6 +1685,11 @@ class Ledger:
                     fingerprint,
                     idempotency_key,
                     row.sync_status,
+                    op_id_db,
+                    row.tipo_flujo,
+                    row.etiqueta_normalizada,
+                    1 if row.es_gasto_operativo else 0,
+                    row.saldo_posterior_cents,
                 ),
             )
             
@@ -1618,13 +1698,20 @@ class Ledger:
                 row._row_index = int(cur.lastrowid)
                 row.tx_fingerprint = fingerprint
                 row.idempotency_key = idempotency_key
+                row.operation_id = op_id
                 return (row._row_index, True)
             else:
                 # Duplicate - fetch existing row
-                existing = conn.execute(
-                    "SELECT id FROM ledger_entries WHERE tx_fingerprint = ?",
-                    (fingerprint,)
-                ).fetchone()
+                if op_id:
+                    existing = conn.execute(
+                        "SELECT id FROM ledger_entries WHERE operation_id = ? OR tx_fingerprint = ?",
+                        (op_id, fingerprint),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        "SELECT id FROM ledger_entries WHERE tx_fingerprint = ?",
+                        (fingerprint,),
+                    ).fetchone()
                 if existing:
                     return (int(existing["id"]), False)
                 # Should not happen, but return 0, False as fallback
@@ -1634,9 +1721,13 @@ class Ledger:
         allowed = {
             "date", "description", "amount", "amount_cents", "category", 
             "account", "account_dest", "currency", "tx_type", "source", 
-            "firefly_id", "tx_fingerprint", "idempotency_key", "sync_status"
+            "firefly_id", "tx_fingerprint", "idempotency_key", "sync_status",
+            "operation_id", "tipo_flujo", "etiqueta_normalizada",
+            "es_gasto_operativo", "saldo_posterior_cents",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
+        if "es_gasto_operativo" in updates and isinstance(updates["es_gasto_operativo"], bool):
+            updates["es_gasto_operativo"] = 1 if updates["es_gasto_operativo"] else 0
         if not updates:
             return
         assignments = ", ".join(f"{k} = ?" for k in updates)
@@ -1654,10 +1745,8 @@ class Ledger:
         """Borra la ultima fila de datos y la devuelve. None si no hay datos."""
         with self._db() as conn:
             row = conn.execute(
-                """
-                SELECT id, date, description, amount, amount_cents, category, account, 
-                       account_dest, currency, tx_type, source, firefly_id,
-                       tx_fingerprint, idempotency_key, sync_status
+                f"""
+                SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 ORDER BY id DESC
                 LIMIT 1
@@ -1774,9 +1863,14 @@ def record_expense(
                 asset_accounts=asset_accounts,
                 currency=match.currency or currency,
             )
-            ledger.update_row(match._row_index, firefly_id=fid, sync_status="synced")
-            match.firefly_id = fid
-            match.sync_status = "synced"
+            if fid == "local_only":
+                ledger.update_row(match._row_index, firefly_id="", sync_status="local_only")
+                match.firefly_id = ""
+                match.sync_status = "local_only"
+            else:
+                ledger.update_row(match._row_index, firefly_id=fid, sync_status="synced")
+                match.firefly_id = fid
+                match.sync_status = "synced"
         except FireflyError as e:
             ledger.update_row(match._row_index, sync_status="failed")
             match.sync_status = "failed"
@@ -1838,9 +1932,14 @@ def record_expense(
             asset_accounts=asset_accounts,
             currency=new_row.currency or currency,
         )
-        new_row.firefly_id = fid
-        new_row.sync_status = "synced"
-        ledger.update_row(idx, firefly_id=fid, sync_status="synced")
+        if fid == "local_only":
+            new_row.firefly_id = ""
+            new_row.sync_status = "local_only"
+            ledger.update_row(idx, firefly_id="", sync_status="local_only")
+        else:
+            new_row.firefly_id = fid
+            new_row.sync_status = "synced"
+            ledger.update_row(idx, firefly_id=fid, sync_status="synced")
     except FireflyError as e:
         new_row.sync_status = "pending"
         log.error("Push a Firefly fallo (entry #%d queda pendiente de sync): %s", idx, e)
@@ -1873,6 +1972,36 @@ def _firefly_transaction_date(row_date: str) -> str:
     return datetime.combine(parsed, datetime.min.time()).astimezone().isoformat(timespec="seconds")
 
 
+def _resolve_counterpart_asset_id(
+    row: LedgerRow,
+    account_id: int,
+    asset_accounts: dict[str, int] | None,
+) -> int:
+    """Resuelve la cuenta asset contraparte para transferencias / reservas."""
+    if row.account_dest:
+        return resolve_asset_account_id(
+            row.account_dest,
+            asset_accounts,
+            default_asset_id=account_id,
+        )
+    if not asset_accounts:
+        return account_id
+    candidates: tuple[str, ...] = ()
+    if row.tipo_flujo == "movimiento_reserva":
+        candidates = ("reserva", "reservas", "reserva pc", "mp reserva")
+    elif row.tipo_flujo == "transferencia_propia":
+        candidates = ("banco", "cuenta propia")
+    for alias in candidates:
+        resolved = resolve_asset_account_id(
+            alias,
+            asset_accounts,
+            default_asset_id=account_id,
+        )
+        if resolved != account_id:
+            return resolved
+    return account_id
+
+
 def _push_firefly(
     row: LedgerRow,
     *,
@@ -1882,7 +2011,7 @@ def _push_firefly(
     asset_accounts: dict[str, int] | None = None,
 ) -> str:
     from money_utils import generate_idempotency_key
-    
+
     is_withdrawal = row.amount_cents < 0
     account_id = resolve_asset_account_id(
         row.account,
@@ -1895,29 +2024,53 @@ def _push_firefly(
     amount_abs = str((Decimal(amount_abs_cents) / Decimal(100)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
     desc = row.description or ("Gasto" if is_withdrawal else "Ingreso")
     tx_date = _firefly_transaction_date(row.date)
-    
-    # Generate idempotency key for external API call
-    idempotency_key = row.idempotency_key or generate_idempotency_key(
-        row.date, row.amount_cents, row.description
+
+    # Generate idempotency key for external API call (prefer operation_id when present)
+    op_id = (row.operation_id or "").strip()
+    idempotency_key = (
+        f"mp-{op_id}"
+        if op_id
+        else (row.idempotency_key or generate_idempotency_key(row.date, row.amount_cents, row.description))
     )
 
+    if row.source.startswith("import"):
+        tags = ["mercadopago", row.source]
+        if row.tipo_flujo:
+            tags.append(f"flujo:{row.tipo_flujo}")
+        if not row.es_gasto_operativo:
+            tags.append("no-operativo")
+        notes_parts = [f"Importado ({row.source})."]
+        if row.etiqueta_normalizada:
+            notes_parts.append(f"Etiqueta: {row.etiqueta_normalizada}.")
+        if op_id:
+            notes_parts.append(f"operation_id: {op_id}.")
+        if row.account:
+            notes_parts.append(f"Cuenta: {row.account}.")
+        notes = " ".join(notes_parts)
+    else:
+        tags = ["telegram-bot", "nl"]
+        notes = "Registrado via Telegram bot (lenguaje natural)."
+
     if row.tx_type == "transferencia":
-        dest_id = resolve_asset_account_id(
-            row.account_dest,
-            asset_accounts,
-            default_asset_id=asset_id,
-        )
+        dest_id = _resolve_counterpart_asset_id(row, account_id, asset_accounts)
+        if dest_id == account_id:
+            # Sin cuenta contraparte distinta en Firefly; no contabilizar como gasto/ingreso
+            return "local_only"
+        if row.tipo_flujo in {"movimiento_reserva", "transferencia_propia"} and row.amount_cents > 0:
+            src_id, dst_id = dest_id, account_id
+        else:
+            src_id, dst_id = account_id, dest_id
         tx: dict = {
             "type": "transfer",
             "date": tx_date,
             "amount": amount_abs,
             "currency_code": currency,
             "description": desc,
-            "source_id": account_id,
-            "destination_id": dest_id,
-            "tags": ["telegram-bot", "nl"],
-            "notes": "Registrado via Telegram bot (lenguaje natural).",
-            "external_id": idempotency_key,  # Use as external_id for idempotency
+            "source_id": src_id,
+            "destination_id": dst_id,
+            "tags": tags,
+            "notes": notes,
+            "external_id": idempotency_key,
         }
     else:
         tx: dict = {
@@ -1926,9 +2079,9 @@ def _push_firefly(
             "amount": amount_abs,
             "currency_code": currency,
             "description": desc,
-            "tags": ["telegram-bot", "nl"],
-            "notes": "Registrado via Telegram bot (lenguaje natural).",
-            "external_id": idempotency_key,  # Use as external_id for idempotency
+            "tags": tags,
+            "notes": notes,
+            "external_id": idempotency_key,
         }
         if is_withdrawal:
             tx["source_id"] = account_id
@@ -1942,7 +2095,7 @@ def _push_firefly(
 
     payload = {
         "error_if_duplicate_hash": False,
-        "apply_rules": True,
+        "apply_rules": not bool(row.category),
         "fire_webhooks": False,
         "transactions": [tx],
     }

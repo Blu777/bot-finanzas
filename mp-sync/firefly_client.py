@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import decimal
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Iterable
 
@@ -23,12 +24,16 @@ class FireflyClient:
         self.base = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self.session = requests.Session()
+        self._retries = retries
+        self._local = threading.local()
+
+    def _build_session(self) -> requests.Session:
+        session = requests.Session()
         retry = Retry(
-            total=retries,
-            connect=retries,
-            read=retries,
-            status=retries,
+            total=self._retries,
+            connect=self._retries,
+            read=self._retries,
+            status=self._retries,
             backoff_factor=0.8,
             status_forcelist=(429, 500, 502, 503, 504),
             # Do not retry POST automatically: a timeout after Firefly accepted a
@@ -37,8 +42,18 @@ class FireflyClient:
             raise_on_status=False,
         )
         adapter = HTTPAdapter(max_retries=retry)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
+
+    @property
+    def session(self) -> requests.Session:
+        """Devuelve una requests.Session dedicada al hilo actual (thread-safe)."""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = self._build_session()
+            self._local.session = sess
+        return sess
 
     # ---------- helpers ----------
     def _h(self, content_type: bool = False) -> dict[str, str]:
@@ -88,6 +103,10 @@ class FireflyClient:
             page += 1
 
     # ---------- accounts ----------
+    def list_asset_accounts(self) -> list[dict]:
+        """Lista todas las cuentas tipo asset en Firefly III (con saldo actual)."""
+        return list(self._paginate("/api/v1/accounts", params={"type": "asset"}))
+
     def get_account(self, account_id: str | int) -> dict | None:
         r = self._request("GET", f"/api/v1/accounts/{account_id}", headers=self._h())
         if r.status_code == 404:
@@ -153,6 +172,10 @@ class FireflyClient:
         candidates = []
         for tx in r.json().get("data", []):
             for journal in tx.get("attributes", {}).get("transactions", []):
+                # Ignorar movimientos ya identificados por operation_id de Mercado Pago
+                ext_id = str(journal.get("external_id") or "").strip()
+                if ext_id.startswith("mp-"):
+                    continue
                 # Convert Firefly amount to cents using Decimal for exact comparison
                 try:
                     j_amount = Decimal(str(journal.get("amount", "0")))
