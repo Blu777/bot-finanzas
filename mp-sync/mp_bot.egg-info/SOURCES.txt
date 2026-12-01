@@ -1,0 +1,6 @@
+pyproject.toml
+mp_bot.egg-info/PKG-INFO
+mp_bot.egg-info/SOURCES.txt
+mp_bot.egg-info/dependency_links.txt
+mp_bot.egg-info/requires.txt
+mp_bot.egg-info/top_level.txt

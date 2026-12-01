@@ -20,10 +20,6 @@ htmlcov/
 # Notas/transcripts locales de trabajo.
 Implement Rule-Based NL Parser.md
 
-# Tests locales.
-mp-sync/tests/
-mp-sync/pyproject.toml
-
 # Composes con secretos reales (NO subir a GitHub).
 docker-compose.yml
 firefly-truenas.yml

@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: mp-bot
+Version: 2.0.0
+Summary: Telegram finance bot for Firefly III, SQLite ledger, Mercado Pago ingestion, and Gemini multimodal parsing.
+Requires-Python: >=3.12
+Requires-Dist: httpx<1.0,>=0.27
+Requires-Dist: python-telegram-bot[job-queue]<23.0,>=21.0
+Requires-Dist: google-genai<2.0,>=1.11.0
+Provides-Extra: dev
+Requires-Dist: pytest<9.0,>=8.0; extra == "dev"
+Requires-Dist: pytest-asyncio<1.0,>=0.24; extra == "dev"
+Requires-Dist: ruff<1.0,>=0.7; extra == "dev"
+Requires-Dist: mypy<2.0,>=1.11; extra == "dev"
