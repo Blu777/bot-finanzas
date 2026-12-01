@@ -28,7 +28,9 @@ EXPENSE_SYSTEM_PROMPT = (
     "- tipo: 'gasto' si sale dinero; 'ingreso' si entra; 'transferencia' entre cuentas propias.\n"
     "- cuenta: alias corto de cuenta origen (ej: Efectivo, Banco, MP). Default 'MP'.\n"
     "- descripcion: comercio o concepto limpio en Title Case.\n"
-    "- categoria: nombre EXACTO de categoria conocida que mejor encaje, o nueva corta si ninguna sirve.\n"
+    "- categoria: nombre EXACTO de categoria conocida que mejor encaje, o nueva corta si ninguna sirve. "
+    "Usar 'Comida Trabajo' SOLO si menciona explicitamente trabajo/oficina/vianda/laburo; "
+    "helados, cafes, bares, restaurantes y salidas van en 'Salidas' o 'Alimentos y Gastronomía'.\n"
     "- fecha: YYYY-MM-DD (usar la fecha del ticket/comprobante si aparece; si no, la fecha de hoy)."
 )
 
@@ -51,6 +53,9 @@ CATEGORIZER_SYSTEM_PROMPT = (
     "Clasificador de transacciones AR (es). Recibis categorias conocidas y "
     "descripciones (una por linea con indice). Devolves SOLO un JSON array de "
     "strings: el nombre EXACTO de categoria por cada tx en orden. "
+    "Usa 'Comida Trabajo' SOLO para almuerzos/viandas de trabajo/oficina; "
+    "helados, cafes, bares y restaurantes van en 'Salidas' o 'Alimentos y Gastronomía'; "
+    "compras en Amazon/MercadoLibre van en 'Compras online' (no 'Delivery'). "
     "Usa un nombre conocido o inventa uno nuevo corto si ninguna encaja bien. "
     "Dejar vacio ('') si no hay ni idea."
 )

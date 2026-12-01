@@ -83,6 +83,47 @@ async def test_rule_parser_skips_llm_when_complete() -> None:
     assert tx.category == "Transporte"
 
 
+@pytest.mark.asyncio
+async def test_helado_portico_categorized_as_salidas_not_comida_trabajo() -> None:
+    llm = _FakeLLM(category="Comida Trabajo")
+    all_cats = [
+        "Comida Trabajo",
+        "Salidas",
+        "Supermercado",
+        "Delivery",
+        "Compras online",
+        "Servicios",
+        "Personal",
+        "Futbol",
+        "Deportes",
+        "Regalos",
+        "Subscripciones",
+    ]
+    cases = [
+        ("helado portico 8500", "Salidas"),
+        ("almuerzo trabajo pollo 7000", "Comida Trabajo"),
+        ("pedido amazon 50 usd", "Compras online"),
+        ("amazon prime 5000", "Subscripciones"),
+        ("rappi sushi 18k", "Delivery"),
+        ("cancha futbol 10k", "Futbol"),
+        ("factura personal 15k", "Servicios"),
+        ("regalo remera juan 25k", "Regalos"),
+        ("agua mineral 2000", "Supermercado"),
+    ]
+    for phrase, expected_cat in cases:
+        res = await parse_expenses_async(
+            phrase,
+            llm_client=llm,
+            categories=all_cats,
+            account_aliases=["MP", "Banco"],
+            today=date(2026, 11, 20),
+            default_currency="ARS",
+        )
+        assert len(res.transactions) == 1, phrase
+        assert res.transactions[0].category == expected_cat, (phrase, res.transactions[0].category)
+    assert llm.calls == 0
+
+
 def test_mp_classifier_generic_and_custom_rules_file(tmp_path: Path) -> None:
     # Non-operative generic
     bull = classify_mp_movement("Transferencia enviada Bull Market Brokers Sa", -25000000)

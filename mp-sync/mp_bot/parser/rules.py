@@ -52,11 +52,86 @@ _INSTALLMENTS_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Ordered from most specific / contextual to most general to prevent mis-categorization.
 _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # 1. Explicit context overrides (gifts, work meals, delivery apps)
+    (("regalo", "regalos", "cumple", "cumpleanos", "flores"), ("Regalos",)),
+    (
+        (
+            "hestia",
+            "toldito",
+            "vianda",
+            "almuerzo trabajo",
+            "comida trabajo",
+            "almuerzo oficina",
+            "comida oficina",
+            "almuerzo laburo",
+            "comida laburo",
+        ),
+        ("Comida Trabajo",),
+    ),
+    (("delivery", "rappi", "pedidosya", "pedidos ya", "glovo"), ("Delivery",)),
+    # 2. Specific subscriptions before generic online shopping (e.g. 'amazon prime' before 'amazon')
+    (
+        (
+            "netflix",
+            "spotify",
+            "disney",
+            "hbo",
+            "max",
+            "amazon prime",
+            "youtube premium",
+            "icloud",
+            "openai",
+            "chatgpt",
+            "claude",
+            "cursor",
+            "tuenti",
+        ),
+        ("Subscripciones", "Servicios y Suscripciones"),
+    ),
+    (("mercadolibre", "meli", "amazon", "aliexpress", "tiendamia", "shein"), ("Compras online",)),
+    # 3. Specific sports before general sports ('cancha futbol' -> Futbol, not Deportes)
+    (("futbol", "cancha futbol", "cancha de futbol", "pelota", "botines", "cuota futbol"), ("Futbol",)),
+    (
+        ("gym", "gimnasio", "cancha", "pileta", "natacion", "deporte", "padel", "tenis", "fitness", "entrenador personal"),
+        ("Deportes", "Entrenamiento y Deporte"),
+    ),
+    # 4. Utilities / Telecom (specific phrases to avoid colliding with 'agua' bottle or 'Personal' category)
+    (
+        (
+            "factura luz",
+            "boleta luz",
+            "luz",
+            "edesur",
+            "edenor",
+            "factura gas",
+            "boleta gas",
+            "gas",
+            "metrogas",
+            "factura agua",
+            "boleta agua",
+            "aysa",
+            "aguas argentinas",
+            "internet",
+            "fibertel",
+            "telecentro",
+            "flow",
+            "personal flow",
+            "factura personal",
+            "linea personal",
+            "movistar",
+            "claro",
+            "celular",
+        ),
+        ("Servicios", "Servicios publicos"),
+    ),
+    # 5. Transport
     (
         (
             "uber",
             "cabify",
+            "didi",
             "taxi",
             "nafta",
             "ypf",
@@ -66,33 +141,66 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "sube",
             "colectivo",
             "subte",
+            "tren",
             "estacionamiento",
+            "cochera",
         ),
         ("Transporte",),
     ),
-    (("delivery", "pedido", "rappi", "pedidosya", "glovo"), ("Delivery",)),
+    # 6. Eating out, ice cream, cafes, bars
     (
         (
             "sushi",
             "restaurant",
             "restaurante",
             "pizzeria",
+            "pizza",
+            "empanadas",
+            "hamburguesa",
+            "hamburgueseria",
             "cafe",
+            "cafeteria",
+            "starbucks",
+            "havanna",
             "bar",
+            "birra",
+            "cerveza",
             "restoran",
             "bodegon",
             "cantina",
-            "hamburgueseria",
+            "parrilla",
+            "helado",
+            "helados",
+            "heladeria",
+            "portico",
+            "freddo",
+            "luccianos",
+            "rapanui",
+            "grido",
+            "pasteleria",
+            "merienda",
+            "postre",
+            "medialunas",
+            "facturas",
+            "cine",
+            "teatro",
+            "boliche",
+            "recital",
         ),
-        ("Salidas",),
+        ("Salidas", "Alimentos y Gastronomía"),
     ),
+    # 7. Groceries / Supermarket (avoid bare 'dia' which collides with 'buen dia' / 'dia del padre')
     (
         (
             "super",
             "supermercado",
+            "super dia",
+            "supermercado dia",
             "chino",
             "verduleria",
             "carniceria",
+            "pescaderia",
+            "dietetica",
             "almacen",
             "kiosco",
             "mayorista",
@@ -100,7 +208,7 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "coto",
             "disco",
             "jumbo",
-            "dia",
+            "vea",
             "changomas",
             "pan",
             "leche",
@@ -113,12 +221,13 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "carne",
             "verdura",
             "fruta",
+            "agua mineral",
         ),
         ("Supermercado", "Alimentos y Almacén"),
     ),
-    (("hestia", "toldito", "vianda", "almuerzo trabajo", "comida trabajo"), ("Comida Trabajo",)),
+    # 8. Personal care, pharmacy, health
     (
-        ("peluqueria", "peluquero", "barberia", "barbero", "corte de pelo", "estetica"),
+        ("peluqueria", "peluquero", "barberia", "barbero", "corte de pelo", "estetica", "perfumeria"),
         ("Personal", "Perfumería y Cuidado Personal"),
     ),
     (
@@ -126,44 +235,15 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("Farmacia", "Salud y Farmacia"),
     ),
     (
-        ("gym", "gimnasio", "cancha", "pileta", "natacion", "deporte", "padel", "tenis", "fitness"),
-        ("Deportes", "Entrenamiento y Deporte"),
-    ),
-    (("futbol", "pelota", "botines", "cuota futbol"), ("Futbol",)),
-    (
-        (
-            "luz",
-            "edesur",
-            "edenor",
-            "gas",
-            "metrogas",
-            "agua",
-            "aysa",
-            "internet",
-            "fibertel",
-            "telecentro",
-            "personal",
-            "movistar",
-            "claro",
-            "celular",
-        ),
-        ("Servicios", "Servicios publicos"),
-    ),
-    (
-        ("netflix", "spotify", "disney", "hbo", "amazon prime", "youtube", "icloud", "openai", "chatgpt"),
-        ("Subscripciones", "Servicios y Suscripciones"),
-    ),
-    (("mercadolibre", "meli", "amazon", "aliexpress", "tiendamia"), ("Compras online",)),
-    (("alquiler", "expensas", "consorcio"), ("Alquiler+Expensas", "Vivienda")),
-    (("prestamo", "cuota prestamo", "devolucion prestamo"), ("Prestamos",)),
-    (("inversion", "plazo fijo", "fci", "cedear", "cripto", "bitcoin", "bono"), ("Inversiones",)),
-    (("sueldo", "honorarios", "cobro", "salario"), ("Sueldo",)),
-    (("regalo", "regalos", "cumple", "cumpleanos", "flores"), ("Regalos",)),
-    (
-        ("medico", "doctor", "clinica", "hospital", "laboratorio", "dentista", "prepaga", "obra social"),
+        ("medico", "doctor", "clinica", "hospital", "laboratorio", "dentista", "odontologo", "psicologo", "prepaga", "obra social", "osde", "swiss medical"),
         ("Salud",),
     ),
-    (("curso", "libro", "libros", "universidad", "clases", "udemy", "coursera"), ("Educación",)),
+    # 9. Housing, finance, education, clothing
+    (("alquiler", "expensas", "consorcio"), ("Alquiler+Expensas", "Vivienda")),
+    (("prestamo", "cuota prestamo", "devolucion prestamo"), ("Prestamos",)),
+    (("inversion", "plazo fijo", "fci", "cedear", "cripto", "bitcoin", "bono", "mep"), ("Inversiones",)),
+    (("sueldo", "honorarios", "cobro", "salario", "aguinaldo"), ("Sueldo",)),
+    (("curso", "libro", "libros", "universidad", "facultad", "clases", "udemy", "coursera"), ("Educación",)),
     (("ropa", "remera", "pantalon", "zapatillas", "campera", "buzo", "zara", "adidas", "nike"), ("Ropa",)),
 )
 
@@ -295,15 +375,18 @@ def canonical_category(description: str, categories: list[str]) -> str:
     if mp_cls.categoria and mp_cls.categoria.lower() in by_lower:
         return by_lower[mp_cls.categoria.lower()]
     desc_norm = _strip_accents(description.lower())
-    for cat in categories:
-        cat_norm = _strip_accents(cat.lower())
-        if cat_norm and re.search(rf"\b{re.escape(cat_norm)}\b", desc_norm):
-            return cat
+    # Evaluate ordered specific hints BEFORE generic category-name substring match
+    # so phrases like 'factura personal' -> Servicios (not 'Personal') and
+    # 'almuerzo trabajo pollo' -> Comida Trabajo (not 'Supermercado').
     for words, candidates in _CATEGORY_HINTS:
         if any(re.search(rf"\b{re.escape(word)}\b", desc_norm) for word in words):
             for candidate in candidates:
                 if candidate.lower() in by_lower:
                     return by_lower[candidate.lower()]
+    for cat in categories:
+        cat_norm = _strip_accents(cat.lower())
+        if cat_norm and re.search(rf"\b{re.escape(cat_norm)}\b", desc_norm):
+            return cat
     return ""
 
 
