@@ -30,15 +30,21 @@ class MPClassification:
 
 # Generic AR merchant rules (personal/contact rules can be added via MP_RULES_FILE JSON)
 _GENERIC_DETERMINISTIC_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("farmacity",), "Salud y Farmacia", "Farmacia (Farmacity)"),
-    (("supermercado", "carrefour"), "Alimentos y Almacén", "Supermercado"),
-    (("sube", "emova subte"), "Transporte", "Transporte público (SUBE / Subte)"),
-    (("tuenti",), "Servicios y Suscripciones", "Telefonía móvil (Tuenti)"),
+    (("sala de ensayo", "clases bajo", "clase bajo", "cuerdas bajo"), "Bajo", "Bajo / Sala de ensayo"),
+    (("prestamo", "creditos de mercado pago", "pago de cuota"), "Prestamos", "Préstamo / Cuota"),
+    (("rappi", "pedidosya", "pedidos ya"), "Delivery", "Delivery"),
+    (("farmacity",), "Farmacia", "Farmacia (Farmacity)"),
     (
-        ("dlocal argentina sa",),
-        "Servicios y Suscripciones",
-        "Servicio / suscripción digital (dLocal)",
+        ("supermercado", "carrefour", "coto", "disco", "jumbo", "vea", "changomas", "chango mas"),
+        "Supermercado",
+        "Supermercado",
     ),
+    (
+        ("sube", "emova subte", "subte", "uber", "cabify", "didi", "dlocal argentina sa"),
+        "Transporte",
+        "Transporte",
+    ),
+    (("tuenti",), "Servicios", "Telefonía móvil (Tuenti)"),
 )
 
 _CUSTOM_DETERMINISTIC_RULES: list[tuple[tuple[str, ...], str, str]] = []
@@ -146,7 +152,7 @@ def classify_mp_movement(
         )
         return MPClassification(
             tipo_flujo="movimiento_reserva",
-            categoria="Reserva / Cuenta Propia",
+            categoria="Movimientos Internos",
             etiqueta_normalizada=label,
             es_gasto_operativo=False,
             matched_rule="non_operative:movimiento_reserva",
@@ -160,7 +166,7 @@ def classify_mp_movement(
         )
         return MPClassification(
             tipo_flujo="movimiento_reserva",
-            categoria="Reserva / Cuenta Propia",
+            categoria="Movimientos Internos",
             etiqueta_normalizada=label,
             es_gasto_operativo=False,
             matched_rule="non_operative:movimiento_reserva",
@@ -175,7 +181,7 @@ def classify_mp_movement(
         )
         return MPClassification(
             tipo_flujo="transferencia_propia",
-            categoria="Reserva / Cuenta Propia",
+            categoria="Movimientos Internos",
             etiqueta_normalizada=label,
             es_gasto_operativo=False,
             matched_rule="non_operative:transferencia_propia",
@@ -184,7 +190,7 @@ def classify_mp_movement(
     if _RENDIMIENTO_RE.search(norm_desc):
         return MPClassification(
             tipo_flujo="ingreso_rendimientos",
-            categoria="Rendimientos",
+            categoria="Inversiones",
             etiqueta_normalizada="Rendimientos Mercado Pago",
             es_gasto_operativo=False,
             matched_rule="non_operative:ingreso_rendimientos",
@@ -239,14 +245,14 @@ def classify_mp_movement(
             )
             return MPClassification(
                 tipo_flujo="transferencia_terceros",
-                categoria="Transferencias a Terceros",
+                categoria="Transferencias",
                 etiqueta_normalizada=etiqueta,
                 es_gasto_operativo=True,
                 matched_rule="fallback:p2p_outflow",
             )
         return MPClassification(
             tipo_flujo="ingreso_terceros",
-            categoria="Ingresos / Reembolsos",
+            categoria="Ingreso",
             etiqueta_normalizada="Transferencia recibida de terceros",
             es_gasto_operativo=False,
             matched_rule="fallback:p2p_inflow",

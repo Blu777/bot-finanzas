@@ -100,10 +100,16 @@ async def test_helado_portico_categorized_as_salidas_not_comida_trabajo() -> Non
         "Deportes",
         "Regalos",
         "Subscripciones",
+        "Bajo",
+        "Ferreteria",
     ]
     cases = [
         ("helado portico 8500", "Salidas"),
         ("almuerzo trabajo pollo 7000", "Comida Trabajo"),
+        ("facturas trabajo 3500", "Comida Trabajo"),
+        ("sala de ensayo 10k", "Bajo"),
+        ("clases bajo 25k", "Bajo"),
+        ("tomacorriente doble 9000", "Ferreteria"),
         ("pedido amazon 50 usd", "Compras online"),
         ("amazon prime 5000", "Subscripciones"),
         ("rappi sushi 18k", "Delivery"),
@@ -130,6 +136,16 @@ def test_mp_classifier_generic_and_custom_rules_file(tmp_path: Path) -> None:
     # Non-operative generic
     bull = classify_mp_movement("Transferencia enviada Bull Market Brokers Sa", -25000000)
     assert bull.tipo_flujo == "inversion" and bull.es_gasto_operativo is False
+    assert bull.categoria == "Inversiones"
+
+    res_pc = classify_mp_movement("Dinero reservado Pc", -6000000)
+    assert res_pc.categoria == "Movimientos Internos" and res_pc.es_gasto_operativo is False
+
+    ensayo = classify_mp_movement("Lautaro Joaquin Bennett (Sala de ensayo)", -1000000)
+    assert ensayo.categoria == "Bajo" and ensayo.es_gasto_operativo is True
+
+    prestamo = classify_mp_movement("Ainara Martina Fernandez Miserizky (Prestamo)", -2000000)
+    assert prestamo.categoria == "Prestamos" and prestamo.es_gasto_operativo is True
 
     # External custom rules file
     rules_path = tmp_path / "mp_rules.json"

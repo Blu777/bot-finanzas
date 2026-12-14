@@ -54,8 +54,19 @@ _INSTALLMENTS_NOISE_RE = re.compile(
 
 # Ordered from most specific / contextual to most general to prevent mis-categorization.
 _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    # 1. Explicit context overrides (gifts, work meals, delivery apps)
+    # 1. Explicit context overrides (gifts, bass/music, work meals, delivery apps)
     (("regalo", "regalos", "cumple", "cumpleanos", "flores"), ("Regalos",)),
+    (
+        (
+            "sala de ensayo",
+            "ensayo",
+            "clase bajo",
+            "clases bajo",
+            "cuerdas bajo",
+            "bajo",
+        ),
+        ("Bajo",),
+    ),
     (
         (
             "hestia",
@@ -67,6 +78,9 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "comida oficina",
             "almuerzo laburo",
             "comida laburo",
+            "trabajo",
+            "oficina",
+            "laburo",
         ),
         ("Comida Trabajo",),
     ),
@@ -86,18 +100,22 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "chatgpt",
             "claude",
             "cursor",
-            "tuenti",
+            "mercado libre plus",
+            "meli plus",
         ),
-        ("Subscripciones", "Servicios y Suscripciones"),
+        ("Suscripciones", "Subscripciones", "Servicios"),
     ),
-    (("mercadolibre", "meli", "amazon", "aliexpress", "tiendamia", "shein"), ("Compras online",)),
-    # 3. Specific sports before general sports ('cancha futbol' -> Futbol, not Deportes)
-    (("futbol", "cancha futbol", "cancha de futbol", "pelota", "botines", "cuota futbol"), ("Futbol",)),
+    (("mercadolibre", "mercado libre", "meli", "amazon", "aliexpress", "tiendamia", "shein"), ("Compras online",)),
+    # 3. Specific sports before general sports ('cancha futbol' / 'reserva cancha' -> Futbol, not Deportes)
+    (
+        ("futbol", "cancha futbol", "cancha de futbol", "reserva cancha", "partido", "pelota", "botines", "cuota futbol"),
+        ("Futbol",),
+    ),
     (
         ("gym", "gimnasio", "cancha", "pileta", "natacion", "deporte", "padel", "tenis", "fitness", "entrenador personal"),
         ("Deportes", "Entrenamiento y Deporte"),
     ),
-    # 4. Utilities / Telecom (specific phrases to avoid colliding with 'agua' bottle or 'Personal' category)
+    # 4. Utilities / Telecom / Services (specific phrases to avoid colliding with 'agua' bottle or 'Personal' category)
     (
         (
             "factura luz",
@@ -122,7 +140,12 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "linea personal",
             "movistar",
             "claro",
+            "tuenti",
             "celular",
+            "lavadero",
+            "gasista",
+            "impresion",
+            "tarjeta de credito",
         ),
         ("Servicios", "Servicios publicos"),
     ),
@@ -147,7 +170,7 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("Transporte",),
     ),
-    # 6. Eating out, ice cream, cafes, bars
+    # 6. Eating out, ice cream, cafes, bars, nights out
     (
         (
             "sushi",
@@ -158,13 +181,20 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "empanadas",
             "hamburguesa",
             "hamburgueseria",
+            "mcdonalds",
+            "burger king",
             "cafe",
             "cafeteria",
+            "jardin cafe",
+            "cloe",
             "starbucks",
             "havanna",
             "bar",
             "birra",
+            "birras",
             "cerveza",
+            "vodka",
+            "asado",
             "restoran",
             "bodegon",
             "cantina",
@@ -185,6 +215,8 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "cine",
             "teatro",
             "boliche",
+            "ropero",
+            "entradas",
             "recital",
         ),
         ("Salidas", "Alimentos y Gastronomía"),
@@ -198,8 +230,11 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "supermercado dia",
             "chino",
             "verduleria",
+            "verdulero",
             "carniceria",
             "pescaderia",
+            "fiambreria",
+            "fiambre",
             "dietetica",
             "almacen",
             "kiosco",
@@ -221,27 +256,46 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "carne",
             "verdura",
             "fruta",
+            "mayonesa",
+            "salsa",
+            "shampoo",
             "agua mineral",
         ),
         ("Supermercado", "Alimentos y Almacén"),
     ),
-    # 8. Personal care, pharmacy, health
+    # 8. Hardware / Ferreteria
     (
-        ("peluqueria", "peluquero", "barberia", "barbero", "corte de pelo", "estetica", "perfumeria"),
+        (
+            "ferreteria",
+            "pilas",
+            "tomacorriente",
+            "tomacorrientes",
+            "cinta aisladora",
+            "destornillador",
+            "tornillos",
+            "enchufe",
+            "bombilla",
+        ),
+        ("Ferreteria",),
+    ),
+    # 9. Personal care, pharmacy, health
+    (
+        ("peluqueria", "peluquero", "barberia", "barbero", "corte de pelo", "estetica", "perfumeria", "perfume", "perfumes", "cuota pc"),
         ("Personal", "Perfumería y Cuidado Personal"),
     ),
     (
-        ("farmacia", "farma", "medicamento", "remedio", "farmacity"),
+        ("farmacia", "farma", "medicamento", "remedio", "farmacity", "minoxidil", "preservativos", "afeitadora", "alcohol", "serum"),
         ("Farmacia", "Salud y Farmacia"),
     ),
     (
         ("medico", "doctor", "clinica", "hospital", "laboratorio", "dentista", "odontologo", "psicologo", "prepaga", "obra social", "osde", "swiss medical"),
         ("Salud",),
     ),
-    # 9. Housing, finance, education, clothing
+    # 10. Housing, internal movements, finance, education, clothing
     (("alquiler", "expensas", "consorcio"), ("Alquiler+Expensas", "Vivienda")),
-    (("prestamo", "cuota prestamo", "devolucion prestamo"), ("Prestamos",)),
-    (("inversion", "plazo fijo", "fci", "cedear", "cripto", "bitcoin", "bono", "mep"), ("Inversiones",)),
+    (("dinero reservado", "dinero retirado", "mp a efectivo", "retiro efectivo"), ("Movimientos Internos",)),
+    (("prestamo", "cuota prestamo", "devolucion prestamo", "creditos de mercado pago"), ("Prestamos",)),
+    (("inversion", "bull market", "plazo fijo", "fci", "cedear", "cripto", "bitcoin", "btc", "bono", "mep", "dolar mep", "cambio dolares", "rendimientos"), ("Inversiones",)),
     (("sueldo", "honorarios", "cobro", "salario", "aguinaldo"), ("Sueldo",)),
     (("curso", "libro", "libros", "universidad", "facultad", "clases", "udemy", "coursera"), ("Educación",)),
     (("ropa", "remera", "pantalon", "zapatillas", "campera", "buzo", "zara", "adidas", "nike"), ("Ropa",)),

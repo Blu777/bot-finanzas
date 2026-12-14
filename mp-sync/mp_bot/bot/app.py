@@ -103,8 +103,13 @@ def build_application(
     validate_on_init: bool = True,
 ) -> Application:
     """Build a fully-wired python-telegram-bot Application with DI and lifecycle hooks."""
-    if settings.mp_rules_file:
-        load_custom_rules(settings.mp_rules_file)
+    rules_path = settings.mp_rules_file
+    if not rules_path:
+        default_rules = Path(settings.local_ledger_csv).parent / "mp_rules.json"
+        if default_rules.exists():
+            rules_path = str(default_rules)
+    if rules_path:
+        load_custom_rules(rules_path)
 
     ff_client = firefly or AsyncFireflyClient(settings.firefly_url, settings.firefly_token)
     ledger_repo = ledger or Ledger(settings.local_ledger_csv)
