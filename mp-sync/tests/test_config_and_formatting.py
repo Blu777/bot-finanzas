@@ -324,3 +324,17 @@ async def test_guard_callback_validate_accounts_and_background_sync_job(tmp_path
     )
     await _job_sync_unsynced(ctx)  # type: ignore[arg-type]
     assert called["limit"] == 20
+
+
+def test_rate_limiter_allows_first_call_when_monotonic_below_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from mp_bot.bot.security import RateLimiter
+
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    limiter = RateLimiter(min_interval_s=60.0)
+    assert limiter.check(1, 2) is True
+    assert limiter.check(1, 2) is False
+

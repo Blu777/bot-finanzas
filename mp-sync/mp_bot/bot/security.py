@@ -31,8 +31,8 @@ class RateLimiter:
                 for k, _ in oldest[: len(self._last_seen) - self.max_entries]:
                     self._last_seen.pop(k, None)
         key = (chat_id, user_id)
-        last = self._last_seen.get(key, 0.0)
-        if now - last < self.min_interval_s:
+        last = self._last_seen.get(key)
+        if last is not None and now - last < self.min_interval_s:
             return False
         self._last_seen[key] = now
         return True
