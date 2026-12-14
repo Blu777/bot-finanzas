@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import tempfile
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
@@ -19,6 +22,125 @@ from mp_bot.services.categorizer import categorize_pending_async
 from mp_bot.services.importer import import_csv_file_async, import_mp_json_file_async
 
 log = logging.getLogger(__name__)
+_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+
+
+def extract_inline_mp_json(text: str) -> tuple[str | None, str | None]:
+    """Detect if a text message is a Mercado Pago JSON payload (raw or fenced).
+
+    Returns (normalized_json_str, error_message):
+    - (json_str, None) when text is a valid MP JSON payload.
+    - (None, error_msg) when text clearly looks like MP JSON but has syntax errors.
+    - (None, None) when text is normal natural-language input.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None, None
+    fence_match = _FENCE_RE.match(raw)
+    candidate = fence_match.group(1).strip() if fence_match else raw
+    if not (
+        (candidate.startswith("[") and candidate.endswith("]"))
+        or (candidate.startswith("{") and candidate.endswith("}"))
+    ):
+        return None, None
+
+    try:
+        parsed: Any = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        if any(k in candidate for k in ('"operation_id"', '"external_id"', '"movimientos"')):
+            return None, f"JSON invalido: {exc.msg} (linea {exc.lineno}, col {exc.colno})."
+        return None, None
+
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("movimientos"), list):
+            return json.dumps(parsed, ensure_ascii=False), None
+        if parsed.get("operation_id") or parsed.get("external_id"):
+            return json.dumps([parsed], ensure_ascii=False), None
+        return None, None
+
+    if (
+        isinstance(parsed, list)
+        and parsed
+        and all(isinstance(x, dict) for x in parsed)
+        and any(x.get("operation_id") or x.get("external_id") for x in parsed)
+    ):
+        return json.dumps(parsed, ensure_ascii=False), None
+
+    return None, None
+
+
+async def _run_json_or_csv_import(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target: Path,
+    *,
+    name: str,
+    is_json: bool,
+) -> None:
+    rt = get_runtime(context)
+    msg = update.message
+    assert msg is not None
+    try:
+        importer = import_mp_json_file_async if is_json else import_csv_file_async
+        result = await importer(
+            target,
+            client=rt.firefly,
+            asset_id=rt.settings.asset_id,
+            asset_accounts=rt.settings.asset_accounts,
+            currency=rt.settings.currency,
+            ledger=rt.ledger,
+            max_rows=rt.settings.max_import_rows,
+        )
+    except ValueError as exc:
+        await msg.reply_text(sanitize_error(exc, prefix="Archivo invalido"))
+        return
+    except Exception as exc:
+        log.exception("Error importando archivo %s", name)
+        await msg.reply_text(sanitize_error(exc, prefix="Error importando"))
+        return
+
+    summary = result.summary()
+    await asyncio.to_thread(
+        rt.ledger.record_operation,
+        "import_mp_json" if is_json else "import_csv",
+        status="ok" if result.errors == 0 else "partial",
+        message=summary,
+        chat_id=msg.chat_id,
+        user_id=update.effective_user.id if update.effective_user else None,
+        username=(update.effective_user.username or "") if update.effective_user else "",
+    )
+    await send_chunked_pre(msg, summary)
+
+    if rt.gemini is not None and result.created > 0:
+        await msg.reply_text("Corriendo IA sobre las pendientes...")
+        try:
+            ai = await categorize_pending_async(rt.firefly, rt.gemini)
+        except Exception as exc:
+            log.exception("Gemini fallo post-import")
+            await msg.reply_text(sanitize_error(exc, prefix="Gemini error"))
+            return
+        await send_chunked_pre(msg, ai.summary())
+
+
+async def handle_inline_json_import(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    json_payload: str,
+) -> None:
+    msg = update.message
+    assert msg is not None
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    await msg.reply_text("Recibi un bloque JSON. Procesando...")
+    with tempfile.TemporaryDirectory() as td:
+        target = Path(td) / "inline_import.json"
+        target.write_text(json_payload, encoding="utf-8")
+        await _run_json_or_csv_import(
+            update,
+            context,
+            target,
+            name="inline_import.json",
+            is_json=True,
+        )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -61,46 +183,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await msg.reply_text("El archivo descargado supera el limite maximo permitido.")
             return
 
-        try:
-            importer = import_mp_json_file_async if is_json else import_csv_file_async
-            result = await importer(
-                target,
-                client=rt.firefly,
-                asset_id=rt.settings.asset_id,
-                asset_accounts=rt.settings.asset_accounts,
-                currency=rt.settings.currency,
-                ledger=rt.ledger,
-                max_rows=rt.settings.max_import_rows,
-            )
-        except ValueError as exc:
-            await msg.reply_text(sanitize_error(exc, prefix="Archivo invalido"))
-            return
-        except Exception as exc:
-            log.exception("Error importando archivo %s", name)
-            await msg.reply_text(sanitize_error(exc, prefix="Error importando"))
-            return
-
-    summary = result.summary()
-    await asyncio.to_thread(
-        rt.ledger.record_operation,
-        "import_mp_json" if is_json else "import_csv",
-        status="ok" if result.errors == 0 else "partial",
-        message=summary,
-        chat_id=msg.chat_id,
-        user_id=update.effective_user.id if update.effective_user else None,
-        username=(update.effective_user.username or "") if update.effective_user else "",
-    )
-    await send_chunked_pre(msg, summary)
-
-    if rt.gemini is not None and result.created > 0:
-        await msg.reply_text("Corriendo IA sobre las pendientes...")
-        try:
-            ai = await categorize_pending_async(rt.firefly, rt.gemini)
-        except Exception as exc:
-            log.exception("Gemini fallo post-import")
-            await msg.reply_text(sanitize_error(exc, prefix="Gemini error"))
-            return
-        await send_chunked_pre(msg, ai.summary())
+        await _run_json_or_csv_import(
+            update,
+            context,
+            target,
+            name=name,
+            is_json=is_json,
+        )
 
 
 async def _handle_pdf_receipt(

@@ -248,3 +248,56 @@ async def test_voice_multimodal_and_document_size_limit(tmp_path: Path) -> None:
     await handle_document(doc_update, ctx)  # type: ignore[arg-type]
     doc.get_file.assert_not_called()
     assert "limite maximo" in doc_msg.reply_text.call_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_inline_json_text_import_raw_fenced_and_invalid(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    rt.gemini = None
+    ctx = _make_context(rt)
+
+    # 1. Raw JSON array pasted directly in chat
+    raw_json = (
+        '[{"operation_id": "inline-01", "fecha": "2026-12-11T15:53:00-03:00", '
+        '"descripcion_original": "Sube", "monto": -5000}]'
+    )
+    msg1 = SimpleNamespace(chat_id=100, text=raw_json, reply_text=AsyncMock())
+    u1 = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=100),
+        effective_user=SimpleNamespace(id=1, username="tiago"),
+        message=msg1,
+    )
+    await handle_other(u1, ctx)  # type: ignore[arg-type]
+    row1 = rt.ledger.find_by_operation_id("inline-01")
+    assert row1 is not None
+    assert row1.date == "2026-12-11T15:53:00-03:00"
+    assert row1.amount_cents == -500000
+
+    # 2. Markdown-fenced ```json block
+    fenced_json = (
+        "```json\n"
+        '[{"operation_id": "inline-02", "fecha": "2026-12-12T20:15:00-03:00", '
+        '"descripcion_original": "Sala de ensayo", "monto": -10000}]\n'
+        "```"
+    )
+    msg2 = SimpleNamespace(chat_id=100, text=fenced_json, reply_text=AsyncMock())
+    u2 = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=100),
+        effective_user=SimpleNamespace(id=1, username="tiago"),
+        message=msg2,
+    )
+    await handle_other(u2, ctx)  # type: ignore[arg-type]
+    row2 = rt.ledger.find_by_operation_id("inline-02")
+    assert row2 is not None
+    assert row2.category == "Bajo"
+
+    # 3. Broken JSON containing operation_id -> clear JSON error instead of NL parser
+    bad_json = '[{"operation_id": "inline-03", "monto": -5000,}]'
+    msg3 = SimpleNamespace(chat_id=100, text=bad_json, reply_text=AsyncMock())
+    u3 = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=100),
+        effective_user=SimpleNamespace(id=1, username="tiago"),
+        message=msg3,
+    )
+    await handle_other(u3, ctx)  # type: ignore[arg-type]
+    assert "json invalido" in msg3.reply_text.call_args.args[0].lower()

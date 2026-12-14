@@ -50,7 +50,7 @@ HELP_TEXT = (
     "  - Escribir texto libre: '7000 chino', 'ayer 15 lucas nafta', 'heladera 300k en 6 cuotas'\n"
     "  - Mandar una nota de voz/audio dictando el gasto\n"
     "  - Mandar una foto o PDF de un ticket/comprobante\n"
-    "  - Adjuntar un CSV o JSON de Mercado Pago para importar"
+    "  - Adjuntar un CSV/JSON o pegar un bloque JSON de Mercado Pago para importar"
 )
 
 

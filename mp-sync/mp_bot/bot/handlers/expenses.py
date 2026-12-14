@@ -112,6 +112,17 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         rt.pending_store.set_message_id(editing.token, sent.message_id)
         return
 
+    if text[0] in {"[", "{", "`"}:
+        from mp_bot.bot.handlers.documents import extract_inline_mp_json, handle_inline_json_import
+
+        inline_json, json_err = extract_inline_mp_json(text)
+        if json_err:
+            await update.message.reply_text(json_err)
+            return
+        if inline_json is not None:
+            await handle_inline_json_import(update, context, inline_json)
+            return
+
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
     try:
