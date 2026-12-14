@@ -1,22 +1,77 @@
 """Safe HTML formatting, Telegram 4096-char chunking, and sanitized error messages."""
 from __future__ import annotations
 
+import contextlib
 import html
+import json
+import logging
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from telegram import Message
-from telegram.constants import ParseMode
+from telegram import CallbackQuery, Message
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, TelegramError
 
 from mp_bot.clients.firefly import FireflyError
 from mp_bot.domain.models import LedgerRow, ParsedExpense
 from mp_bot.domain.money import cents_to_display, decimal_to_cents
 
+log = logging.getLogger(__name__)
 TELEGRAM_MAX_LEN = 4096
 
 
 def pre(text: str) -> str:
     return f"<pre>{html.escape(text)}</pre>"
+
+
+def truncate_pre(text: str, *, prefix: str = "", max_total: int = TELEGRAM_MAX_LEN) -> str:
+    """Return prefix + <pre>escaped</pre> guaranteed to fit within Telegram's 4096-char limit."""
+    budget = max(64, max_total - len(prefix) - len("<pre></pre>"))
+    escaped = html.escape(text)
+    if len(escaped) <= budget:
+        return f"{prefix}<pre>{escaped}</pre>"
+    suffix = "\n... (truncado)"
+    cut = max(16, budget - len(suffix))
+    # Avoid cutting inside an HTML entity like &amp;
+    trimmed = escaped[:cut]
+    last_amp = trimmed.rfind("&")
+    if last_amp != -1 and ";" not in trimmed[last_amp:]:
+        trimmed = trimmed[:last_amp]
+    return f"{prefix}<pre>{trimmed}{suffix}</pre>"
+
+
+async def safe_edit_text(
+    query: CallbackQuery,
+    text: str,
+    *,
+    parse_mode: ParseMode | str | None = None,
+    reply_markup: Any = None,
+) -> None:
+    """Edit callback message safely, ignoring 'Message is not modified' and expired message errors."""
+    bounded = text if len(text) <= TELEGRAM_MAX_LEN else text[: TELEGRAM_MAX_LEN - 16] + "\n... (truncado)"
+    try:
+        kwargs: dict[str, Any] = {}
+        if parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            kwargs["reply_markup"] = reply_markup
+        await query.edit_message_text(bounded, **kwargs)
+    except BadRequest as exc:
+        msg = str(exc).lower()
+        if "message is not modified" in msg:
+            return
+        log.warning("edit_message_text fallo (%s); fallback a query.answer", exc)
+        with contextlib.suppress(TelegramError):
+            await query.answer("No se pudo actualizar este mensaje.", show_alert=False)
+    except TelegramError as exc:
+        log.warning("TelegramError en edit_message_text: %s", exc)
+
+
+async def safe_chat_action(bot: Any, chat_id: int, action: ChatAction = ChatAction.TYPING) -> None:
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=action)
+    except TelegramError as exc:
+        log.debug("send_chat_action fallo (ignorado): %s", exc)
 
 
 def code(text: str) -> str:
@@ -35,6 +90,10 @@ def sanitize_error(exc: Exception, *, prefix: str = "Error") -> str:
         if exc.status_code and exc.status_code >= 500:
             return f"{prefix}: Firefly III devolvio un error interno ({exc.status_code})."
         return f"{prefix}: no se pudo comunicar con Firefly III. Revisa los logs."
+    if isinstance(exc, UnicodeDecodeError):
+        return f"{prefix}: no se pudo leer la codificacion del archivo (usa UTF-8 o Latin-1)."
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{prefix}: el archivo JSON tiene errores de formato."
     if isinstance(exc, ValueError):
         return f"{prefix}: {str(exc)[:240]}"
     return f"{prefix}: ocurrio un error interno. Revisa los logs del bot."

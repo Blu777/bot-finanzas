@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from mp_bot.bot.security import PendingStore, RateLimiter
 from mp_bot.clients.firefly import AsyncFireflyClient, FireflyError
 from mp_bot.clients.gemini import GeminiClient
 from mp_bot.core.config import Settings
+from mp_bot.core.logging import register_log_secrets
 from mp_bot.parser.mp_classifier import load_custom_rules
 from mp_bot.services.sync import SyncService
 from mp_bot.storage.ledger import Ledger
@@ -54,7 +56,10 @@ log = logging.getLogger(__name__)
 
 def _write_heartbeat(path_str: str) -> None:
     try:
-        Path(path_str).write_text(str(int(time.time())), encoding="utf-8")
+        target = Path(path_str)
+        tmp = target.with_name(f"{target.name}.tmp")
+        tmp.write_text(str(int(time.time())), encoding="utf-8")
+        os.replace(tmp, target)
     except OSError as exc:
         log.debug("No se pudo escribir heartbeat %s: %s", path_str, exc)
 
@@ -90,8 +95,26 @@ async def _job_sync_unsynced(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _job_heartbeat(context: ContextTypes.DEFAULT_TYPE) -> None:
     runtime: BotRuntime | None = context.application.bot_data.get(RUNTIME_KEY)
-    if runtime is not None:
-        _write_heartbeat(runtime.settings.heartbeat_file)
+    if runtime is None:
+        return
+    updater = getattr(context.application, "updater", None)
+    if updater is not None and not updater.running:
+        log.warning("Polling detenido; omitiendo actualizacion de heartbeat.")
+        return
+    await asyncio.to_thread(_write_heartbeat, runtime.settings.heartbeat_file)
+
+
+async def _global_error_handler(
+    update: object, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    log.exception("Excepcion no controlada en handler Telegram: %s", context.error)
+    if isinstance(update, Update) and update.effective_message is not None:
+        try:
+            await update.effective_message.reply_text(
+                "Ocurrio un error inesperado procesando tu solicitud. Revisa los logs del bot."
+            )
+        except Exception:
+            log.debug("No se pudo notificar error global al chat")
 
 
 def build_application(
@@ -103,6 +126,7 @@ def build_application(
     validate_on_init: bool = True,
 ) -> Application:
     """Build a fully-wired python-telegram-bot Application with DI and lifecycle hooks."""
+    register_log_secrets((settings.bot_token, settings.firefly_token, settings.gemini_api_key))
     rules_path = settings.mp_rules_file
     if not rules_path:
         default_rules = Path(settings.local_ledger_csv).parent / "mp_rules.json"
@@ -166,7 +190,10 @@ def build_application(
 
     async def post_shutdown(application: Application) -> None:
         await runtime.firefly.aclose()
-        log.info("Clientes cerrados limpiamente (graceful shutdown).")
+        if runtime.gemini is not None:
+            await runtime.gemini.aclose()
+        await asyncio.to_thread(runtime.ledger.checkpoint)
+        log.info("Clientes cerrados y WAL consolidado (graceful shutdown).")
 
     app = (
         Application.builder()
@@ -203,6 +230,7 @@ def build_application(
     app.add_handler(CallbackQueryHandler(on_nl_confirm, pattern=r"^nlc:"))
     app.add_handler(CallbackQueryHandler(on_cat_confirm, pattern=r"^nlcat:"))
     app.add_handler(CallbackQueryHandler(on_undo_callback, pattern=r"^undo:"))
+    app.add_error_handler(_global_error_handler)
 
     return app
 
@@ -211,6 +239,15 @@ def run_bot(*, dry_run: bool = False) -> int:
     settings = Settings.from_env()
     app = build_application(settings, validate_on_init=not dry_run)
     if dry_run:
+        runtime: BotRuntime | None = app.bot_data.get(RUNTIME_KEY)
+        if runtime is not None:
+            async def _close_dry_run() -> None:
+                await runtime.firefly.aclose()
+                if runtime.gemini is not None:
+                    await runtime.gemini.aclose()
+                await asyncio.to_thread(runtime.ledger.checkpoint)
+
+            asyncio.run(_close_dry_run())
         log.info(
             "Dry-run OK: settings validados, ledger inicializado en %s, %d handlers registrados.",
             settings.local_ledger_csv,

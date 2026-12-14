@@ -86,6 +86,12 @@ def account_picker_keyboard(token: str, aliases: list[str]) -> InlineKeyboardMar
     return InlineKeyboardMarkup(rows)
 
 
+def edit_amount_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Cancelar edicion", callback_data=f"nlc:back:{token}")]]
+    )
+
+
 def new_category_keyboard(token: str, category_name: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -115,15 +121,26 @@ def undo_selector_keyboard(token: str, entries: list[LedgerRow]) -> InlineKeyboa
     return InlineKeyboardMarkup(rows)
 
 
-def undo_confirm_keyboard(token: str, row_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
+def undo_confirm_keyboard(
+    token: str, row_id: int, *, group_count: int = 1
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
         [
+            InlineKeyboardButton(
+                f"Si, borrar #{row_id}",
+                callback_data=f"undo:ok:{token}:{row_id}",
+            ),
+            InlineKeyboardButton("Cancelar", callback_data=f"undo:cancel:{token}"),
+        ]
+    ]
+    if group_count > 1:
+        rows.insert(
+            1,
             [
                 InlineKeyboardButton(
-                    f"Si, borrar #{row_id}",
-                    callback_data=f"undo:ok:{token}:{row_id}",
-                ),
-                InlineKeyboardButton("Cancelar", callback_data=f"undo:cancel:{token}"),
-            ]
-        ]
-    )
+                    f"Borrar todas las cuotas ({group_count})",
+                    callback_data=f"undo:okgrp:{token}:{row_id}",
+                )
+            ],
+        )
+    return InlineKeyboardMarkup(rows)

@@ -141,10 +141,10 @@ def test_mp_classifier_generic_and_custom_rules_file(tmp_path: Path) -> None:
     res_pc = classify_mp_movement("Dinero reservado Pc", -6000000)
     assert res_pc.categoria == "Movimientos Internos" and res_pc.es_gasto_operativo is False
 
-    ensayo = classify_mp_movement("Lautaro Joaquin Bennett (Sala de ensayo)", -1000000)
+    ensayo = classify_mp_movement("Estudio Demo (Sala de ensayo)", -1000000)
     assert ensayo.categoria == "Bajo" and ensayo.es_gasto_operativo is True
 
-    prestamo = classify_mp_movement("Ainara Martina Fernandez Miserizky (Prestamo)", -2000000)
+    prestamo = classify_mp_movement("Contacto Demo (Prestamo)", -2000000)
     assert prestamo.categoria == "Prestamos" and prestamo.es_gasto_operativo is True
 
     # External custom rules file
@@ -268,3 +268,113 @@ def test_normalize_date_and_json_description_fallbacks(tmp_path: Path) -> None:
         "Kiosco",
         "Mercado Pago",
     ]
+
+
+@pytest.mark.asyncio
+async def test_phase1_parser_regressions() -> None:
+    today = date(2026, 11, 20)
+    cats = ["Supermercado", "Transporte", "Comida Trabajo", "Salidas", "Farmacia", "Servicios", "Alquiler+Expensas"]
+    accounts = ["Efectivo", "Mercado Pago", "Banco", "MP"]
+
+    # Decimal comma must NOT split segment into two transactions
+    res_dec = await parse_expenses_async(
+        "super 1.250,50 efectivo",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert len(res_dec.transactions) == 1
+    assert res_dec.transactions[0].amount_cents == -125050
+    assert res_dec.transactions[0].account == "Efectivo"
+    assert res_dec.transactions[0].category == "Supermercado"
+
+    # Multi-expense comma separator (followed by space) still splits cleanly
+    res_multi = await parse_expenses_async(
+        "cafe 3000, taxi 5000",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert len(res_multi.transactions) == 2
+    assert [t.amount_cents for t in res_multi.transactions] == [-300000, -500000]
+
+    # Installment 2/6 must NOT be parsed as date 2026-06-02
+    res_inst = await parse_expenses_async(
+        "cuota 2/6 seguro 15000",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert len(res_inst.transactions) == 1
+    assert res_inst.transactions[0].date == "2026-11-20"
+    assert res_inst.transactions[0].installment_current == 2
+    assert res_inst.transactions[0].installment_total == 6
+
+    # Transfer destination with multiple words ("Mercado Pago")
+    res_tr = await parse_expenses_async(
+        "transferi 50000 de Efectivo a Mercado Pago",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert len(res_tr.transactions) == 1
+    assert res_tr.transactions[0].tx_type == "transferencia"
+    assert res_tr.transactions[0].account == "Efectivo"
+    assert res_tr.transactions[0].account_dest == "Mercado Pago"
+
+    # Income precedence over 'alquiler' + word-boundary 'ayer' + no false 'trabajo' hijack
+    res_inc = await parse_expenses_async(
+        "cobre alquiler 300k",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert res_inc.transactions[0].tx_type == "ingreso"
+    assert res_inc.transactions[0].amount_cents == 30000000
+
+    res_bayer = await parse_expenses_async(
+        "farmacia bayer 8000",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert res_bayer.transactions[0].date == "2026-11-20"
+    assert res_bayer.transactions[0].category == "Farmacia"
+
+    res_uber = await parse_expenses_async(
+        "uber al trabajo 5000",
+        llm_client=None,
+        categories=cats,
+        account_aliases=accounts,
+        today=today,
+        default_currency="ARS",
+    )
+    assert res_uber.transactions[0].category == "Transporte"
+
+    # mp_classifier word boundary: "Nivea" must NOT match "vea" -> Supermercado
+    assert classify_mp_movement("Pago Nivea Store", -50000).categoria == ""
+    assert classify_mp_movement("Pago Supermercado Vea", -50000).categoria == "Supermercado"
+
+
+def test_load_csv_rows_cp1252_fallback(tmp_path: Path) -> None:
+    from mp_bot.services.importer import load_csv_rows
+
+    csv_path = tmp_path / "latin1.csv"
+    content = "Date,Description,Amount,External_ID\n2026-11-20,Café Crème,-1500,op-latin-1\n"
+    csv_path.write_bytes(content.encode("cp1252"))
+    rows, fmt = load_csv_rows(csv_path)
+    assert fmt == "canonical"
+    assert len(rows) == 1
+    assert rows[0]["Description"] == "Café Crème"

@@ -9,13 +9,29 @@ from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 from mp_bot.bot.context import get_runtime
-from mp_bot.bot.formatting import sanitize_error
+from mp_bot.bot.formatting import safe_chat_action, sanitize_error
 from mp_bot.bot.handlers.expenses import send_confirmation_prompt
 from mp_bot.bot.security import guard_message
 
 log = logging.getLogger(__name__)
 
 _MAX_AUDIO_BYTES = 5 * 1024 * 1024
+_ALLOWED_AUDIO_MIMES = frozenset(
+    {
+        "audio/ogg",
+        "audio/opus",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/m4a",
+        "audio/x-m4a",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/webm",
+        "audio/flac",
+        "audio/aac",
+    }
+)
 
 
 async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -36,13 +52,22 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text("El audio supera el limite maximo de 5 MB.")
         return
 
-    mime = getattr(media, "mime_type", None) or "audio/ogg"
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    mime = (getattr(media, "mime_type", None) or "audio/ogg").split(";")[0].strip().lower()
+    if mime not in _ALLOWED_AUDIO_MIMES:
+        await msg.reply_text(f"Formato de audio no soportado ({mime}).")
+        return
+    await safe_chat_action(context.bot, msg.chat_id, ChatAction.TYPING)
     await msg.reply_text("Escuchando nota de voz...")
 
     try:
         tg_file = await media.get_file()
         raw_bytes = bytes(await tg_file.download_as_bytearray())
+        if not raw_bytes:
+            await msg.reply_text("El audio esta vacio.")
+            return
+        if len(raw_bytes) > _MAX_AUDIO_BYTES:
+            await msg.reply_text("El audio supera el limite maximo de 5 MB.")
+            return
         cats = [c["attributes"]["name"] for c in await rt.firefly.list_categories()]
         parsed = await rt.gemini.parse_media_expense(
             raw_bytes,
@@ -89,12 +114,18 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text("La imagen supera el limite maximo permitido.")
         return
 
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    await safe_chat_action(context.bot, msg.chat_id, ChatAction.TYPING)
     await msg.reply_text("Analizando ticket/comprobante...")
 
     try:
         tg_file = await best_photo.get_file()
         raw_bytes = bytes(await tg_file.download_as_bytearray())
+        if not raw_bytes:
+            await msg.reply_text("La imagen esta vacia.")
+            return
+        if len(raw_bytes) > rt.settings.max_upload_bytes:
+            await msg.reply_text("La imagen supera el limite maximo permitido.")
+            return
         cats = [c["attributes"]["name"] for c in await rt.firefly.list_categories()]
         parsed = await rt.gemini.parse_media_expense(
             raw_bytes,

@@ -19,7 +19,8 @@ async def cmd_categorias(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     try:
         cats = await rt.firefly.list_categories()
     except FireflyError as exc:
@@ -37,7 +38,8 @@ async def cmd_reglas(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     title = rt.settings.rule_group_title
     try:
         group = await rt.firefly.get_or_create_rule_group(title)
@@ -57,7 +59,8 @@ async def cmd_aprender(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     text = (update.message.text or "").removeprefix("/aprender").strip()
     if "=>" not in text:
         await update.message.reply_text(
@@ -97,7 +100,8 @@ async def cmd_borrar_regla(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     args = context.args or []
     if not args or not args[0].isdigit():
         await update.message.reply_text("Uso: /borrar_regla <id>")
@@ -116,7 +120,8 @@ async def cmd_categorizar(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     if rt.gemini is None:
         await update.message.reply_text("GEMINI_API_KEY no configurada.")
         return
@@ -134,7 +139,8 @@ async def cmd_aplicar_reglas(update: Update, context: ContextTypes.DEFAULT_TYPE)
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     title = rt.settings.rule_group_title
     await update.message.reply_text(
         f"Disparando grupo de reglas '{title}' sobre tx existentes..."

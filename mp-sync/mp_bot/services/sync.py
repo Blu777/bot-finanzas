@@ -69,7 +69,7 @@ def _external_id_for_row(row: LedgerRow) -> str:
     if op_id:
         return f"mp-{op_id}"
     return row.idempotency_key or generate_idempotency_key(
-        row.date, row.amount_cents, row.description
+        row.date, row.amount_cents, row.description, currency=row.currency
     )
 
 
@@ -90,7 +90,12 @@ class SyncService:
         self.asset_id = asset_id
         self.asset_accounts = asset_accounts or {"default": asset_id}
         self.currency = currency
-        self._retry_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
+        self._retry_lock = self._sync_lock
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        return self._sync_lock
 
     async def push_to_firefly(self, row: LedgerRow) -> str:
         """Push a LedgerRow to Firefly III. Returns Firefly group ID or 'local_only'."""
@@ -195,6 +200,10 @@ class SyncService:
                 message="No se reconocio un monto.",
             )
 
+        async with self._sync_lock:
+            return await self._record_expense_locked(parsed)
+
+    async def _record_expense_locked(self, parsed: ParsedExpense) -> RecordResult:
         match = await asyncio.to_thread(
             self.ledger.find_match,
             parsed.amount_cents,
@@ -252,6 +261,9 @@ class SyncService:
             tx_type=parsed.tx_type,
             source="bot",
             sync_status="pending",
+            installment_group=parsed.installment_group,
+            installment_current=parsed.installment_current,
+            installment_total=parsed.installment_total,
         )
         idx, was_inserted = await asyncio.to_thread(self.ledger.append, new_row)
         if not was_inserted:
@@ -317,11 +329,21 @@ class SyncService:
                 message="Agregado al ledger y a Firefly.",
             )
         except FireflyError as exc:
-            row.sync_status = "failed"
+            next_status = "failed" if exc.is_retryable else "permanent_error"
+            row.sync_status = next_status
             await asyncio.to_thread(
-                self.ledger.update_row, row._row_index, sync_status="failed"
+                self.ledger.update_row, row._row_index, sync_status=next_status
             )
-            log.error("Push a Firefly fallo (entry #%d): %s", row._row_index, exc)
+            log.error("Push a Firefly fallo (entry #%d, status=%s): %s", row._row_index, next_status, exc)
+            if not exc.is_retryable:
+                return RecordResult(
+                    action="created_pending" if success_action == "created" else "sync_failed",
+                    row=row,
+                    message=(
+                        f"Guardado localmente, pero Firefly rechazo la transaccion "
+                        f"(HTTP {exc.status_code}); requiere revision manual."
+                    ),
+                )
             return RecordResult(
                 action="created_pending" if success_action == "created" else "sync_failed",
                 row=row,
@@ -330,7 +352,7 @@ class SyncService:
 
     async def retry_sync(self, *, limit: int = 50) -> tuple[int, int]:
         """Serialize retry_sync with asyncio.Lock and ALWAYS check external_id before POST."""
-        async with self._retry_lock:
+        async with self._sync_lock:
             to_retry = await asyncio.to_thread(self.ledger.get_unsynced, limit)
             ok = 0
             failed = 0
@@ -367,15 +389,25 @@ class SyncService:
                         )
                     ok += 1
                 except FireflyError as exc:
+                    next_status = "failed" if exc.is_retryable else "permanent_error"
                     await asyncio.to_thread(
-                        self.ledger.update_row, row._row_index, sync_status="failed"
+                        self.ledger.update_row, row._row_index, sync_status=next_status
                     )
-                    log.error("retry_sync fallo para entry #%d: %s", row._row_index, exc)
+                    log.error(
+                        "retry_sync fallo para entry #%d (status=%s): %s",
+                        row._row_index,
+                        next_status,
+                        exc,
+                    )
                     failed += 1
             return ok, failed
 
     async def undo_entry(self, row_id: int) -> tuple[LedgerRow | None, str]:
         """Firefly-first undo: delete in Firefly BEFORE deleting in SQLite."""
+        async with self._sync_lock:
+            return await self._undo_entry_locked(row_id)
+
+    async def _undo_entry_locked(self, row_id: int) -> tuple[LedgerRow | None, str]:
         entry = await asyncio.to_thread(self.ledger.get_by_id, row_id)
         if entry is None:
             return None, "No encontre esa entrada en el ledger."
@@ -397,7 +429,32 @@ class SyncService:
                             "no se borro del ledger local para evitar inconsistencia."
                         )
 
-        removed = await asyncio.to_thread(self.ledger.delete_by_id, row_id)
+        try:
+            removed = await asyncio.to_thread(self.ledger.delete_by_id, row_id)
+        except Exception as exc:
+            log.exception("Fallo borrado local en undo_entry (#%d): %s", row_id, exc)
+            if entry.firefly_id:
+                return None, (
+                    f"{firefly_note}, pero fallo el borrado en el ledger local (#{row_id}). "
+                    "Revisa la entrada manualmente."
+                )
+            return None, f"Error borrando la entrada #{row_id} del ledger local."
         if removed is None:
             return None, "La entrada ya habia sido eliminada."
         return removed, firefly_note
+
+    async def undo_installment_group(self, group_id: str) -> tuple[list[LedgerRow], list[str]]:
+        """Delete all installments in a group (Firefly-first per installment)."""
+        async with self._sync_lock:
+            entries = await asyncio.to_thread(self.ledger.find_by_installment_group, group_id)
+            if not entries:
+                return [], ["No encontre cuotas para ese grupo."]
+            deleted: list[LedgerRow] = []
+            notes: list[str] = []
+            for entry in entries:
+                removed, note = await self._undo_entry_locked(entry._row_index)
+                if removed is not None:
+                    deleted.append(removed)
+                else:
+                    notes.append(f"#{entry._row_index}: {note}")
+            return deleted, notes

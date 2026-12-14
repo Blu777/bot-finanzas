@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=appuser:appuser mp_bot/ ./mp_bot/
 COPY --chown=appuser:appuser telegram_bot.py import_mp_json.py seed_rules.py ./
-COPY --chown=appuser:appuser config.py firefly_client.py firefly_import.py gemini_categorizer.py gemini_config.py money_utils.py mp_classifier.py nl_expense.py retry_utils.py ./
+RUN pip install --no-cache-dir --no-deps .
 
 USER appuser
 

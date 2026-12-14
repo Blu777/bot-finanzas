@@ -93,7 +93,8 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     stats = await asyncio.to_thread(rt.ledger.stats)
     firefly_ok = "OK"
     try:
@@ -119,7 +120,8 @@ async def cmd_saldo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     query_account = " ".join(context.args or []).strip()
     try:
         if query_account:
@@ -154,7 +156,8 @@ async def cmd_cuentas(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     lines = ["Aliases configurados:"]
     for alias, aid in sorted(rt.settings.asset_accounts.items()):
         tag = " (default)" if alias == "default" else ""
@@ -197,7 +200,8 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     try:
         label, start_date, end_date = _resolve_period_args(context.args or [])
     except ValueError as exc:
@@ -213,11 +217,12 @@ async def cmd_ultimos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     limit = 5
     if context.args:
         try:
-            limit = int(context.args[0])
+            limit = max(1, min(int(context.args[0]), 50))
         except ValueError:
             await update.message.reply_text("Uso: /ultimos [cantidad]")
             return
@@ -229,7 +234,8 @@ async def cmd_buscar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     term = " ".join(context.args or []).strip()
     if not term:
         await update.message.reply_text("Uso: /buscar <texto>")
@@ -244,16 +250,26 @@ async def cmd_retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
-    pending = await asyncio.to_thread(rt.ledger.get_unsynced)
-    if not pending:
+    if update.message is None:
+        return
+    stats = await asyncio.to_thread(rt.ledger.stats)
+    total_unsynced = stats["unsynced"]
+    if total_unsynced == 0:
         await update.message.reply_text("No hay entradas pendientes de sync con Firefly.")
         return
-    await update.message.reply_text(f"Reintentando sync de {len(pending)} entrada(s)...")
+    batch_size = min(total_unsynced, 50)
+    await update.message.reply_text(
+        f"Reintentando sync de {batch_size} de {total_unsynced} entrada(s)..."
+        if total_unsynced > 50
+        else f"Reintentando sync de {batch_size} entrada(s)..."
+    )
     ok, failed = await rt.sync.retry_sync(limit=50)
     parts = ["Retry completado:", f"  Sincronizadas: {ok}"]
     if failed:
-        parts.append(f"  Fallidas (Firefly no respondio): {failed}")
+        parts.append(f"  Fallidas: {failed}")
+    remaining = (await asyncio.to_thread(rt.ledger.stats))["unsynced"]
+    if remaining > 0:
+        parts.append(f"  Restantes pendientes: {remaining} (volve a correr /retry)")
     await asyncio.to_thread(
         rt.ledger.record_operation,
         "retry_sync",

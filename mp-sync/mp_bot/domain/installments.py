@@ -13,7 +13,7 @@ _INSTALLMENTS_SLASH_RE = re.compile(
     re.IGNORECASE,
 )
 _INSTALLMENTS_TOTAL_RE = re.compile(
-    r"\b(?:en\s+)?(\d{1,2})\s*(?:cuotas?|x)\b",
+    r"\b(?:en\s+)?(\d{1,2})\s*cuotas?\b|\ben\s+(\d{1,2})\s*x\b",
     re.IGNORECASE,
 )
 
@@ -34,7 +34,7 @@ def detect_installments(text: str) -> tuple[int, int] | None:
 
     m_total = _INSTALLMENTS_TOTAL_RE.search(text)
     if m_total:
-        total = int(m_total.group(1))
+        total = int(m_total.group(1) or m_total.group(2))
         if 2 <= total <= 60:
             return (0, total)
     return None
@@ -59,6 +59,8 @@ def expand_installments(
     Any remainder cents are added to the first generated installment so the sum of
     all installments equals expense.amount_cents exactly.
     """
+    if start_installment < 1:
+        raise ValueError("start_installment debe ser >= 1")
     if total_installments <= 1:
         return [expense]
 

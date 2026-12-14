@@ -66,7 +66,11 @@ def _norm(value: str) -> str:
 
 
 def _contains_any(norm_text: str, patterns: tuple[str, ...] | list[str]) -> bool:
-    return any(p in norm_text for p in patterns if p)
+    return any(
+        bool(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", norm_text))
+        for p in patterns
+        if p
+    )
 
 
 def load_custom_rules(rules_path: str | Path | None) -> int:
@@ -172,7 +176,8 @@ def classify_mp_movement(
             matched_rule="non_operative:movimiento_reserva",
         )
 
-    all_own_patterns = [*own_account_patterns, *_CUSTOM_OWN_ACCOUNT_PATTERNS]
+    norm_own_param = [_norm(p) for p in own_account_patterns if p and p.strip()]
+    all_own_patterns = [*norm_own_param, *_CUSTOM_OWN_ACCOUNT_PATTERNS]
     if all_own_patterns and _contains_any(norm_desc, all_own_patterns):
         label = (
             "Transferencia a cuenta propia"
@@ -205,9 +210,13 @@ def classify_mp_movement(
             matched_rule="non_operative:ingreso_inversion",
         )
 
+    norm_extra_rules = tuple(
+        (tuple(_norm(p) for p in pats if p and p.strip()), cat, label)
+        for pats, cat, label in extra_rules
+    )
     # 2. Deterministic merchant/contact rules (custom overrides first, then generic)
     for patterns, categoria, etiqueta in (
-        *extra_rules,
+        *norm_extra_rules,
         *_CUSTOM_DETERMINISTIC_RULES,
         *_GENERIC_DETERMINISTIC_RULES,
     ):

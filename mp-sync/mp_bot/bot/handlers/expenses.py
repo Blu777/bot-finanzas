@@ -10,11 +10,19 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
 from mp_bot.bot.context import BotRuntime, get_runtime
-from mp_bot.bot.formatting import format_parse_preview, pre, sanitize_error, send_chunked_pre
+from mp_bot.bot.formatting import (
+    format_parse_preview,
+    safe_chat_action,
+    safe_edit_text,
+    sanitize_error,
+    send_chunked_pre,
+    truncate_pre,
+)
 from mp_bot.bot.keyboards import (
     account_picker_keyboard,
     category_picker_keyboard,
     confirm_expense_keyboard,
+    edit_amount_keyboard,
     new_category_keyboard,
 )
 from mp_bot.bot.security import guard_callback, guard_message
@@ -71,7 +79,7 @@ async def send_confirmation_prompt(
     )
     preview = format_parse_preview(transactions, warnings)
     sent = await message.reply_text(
-        "Necesito confirmacion antes de guardar:\n" + pre(preview),
+        truncate_pre(preview, prefix="Necesito confirmacion antes de guardar:\n"),
         parse_mode=ParseMode.HTML,
         reply_markup=confirm_expense_keyboard(action.token, transactions),
     )
@@ -82,7 +90,8 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     rt = get_runtime(context)
     if not await guard_message(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
-    assert update.message is not None
+    if update.message is None:
+        return
     text = (update.message.text or "").strip()
     if not text:
         return
@@ -94,18 +103,31 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     # Check if user is replying with an edited amount for an active pending confirmation
     editing = rt.pending_store.find_editing_amount(chat_id=chat_id, user_id=user_id)
     if editing is not None:
+        if text.lower() in {"cancelar", "/cancelar", "volver"}:
+            editing.editing_field = ""
+            txs = editing.payload["transactions"]
+            preview = format_parse_preview(txs, editing.payload.get("warnings", []))
+            sent = await update.message.reply_text(
+                truncate_pre(preview, prefix="Edicion cancelada. Confirmar antes de guardar:\n"),
+                parse_mode=ParseMode.HTML,
+                reply_markup=confirm_expense_keyboard(editing.token, txs),
+            )
+            rt.pending_store.set_message_id(editing.token, sent.message_id)
+            return
         cents = parse_amount_to_cents(text)
         if cents is None or cents == 0:
-            await update.message.reply_text("Monto invalido. Escribi solo el monto (ej: 15000 o 15.5k).")
+            await update.message.reply_text(
+                "Monto invalido. Escribi solo el monto (ej: 15000 o 15.5k) o 'cancelar'."
+            )
             return
-        txs: list[ParsedExpense] = editing.payload["transactions"]
+        txs = editing.payload["transactions"]
         first = txs[0]
         signed = abs(cents) if first.tx_type in {"ingreso", "transferencia"} else -abs(cents)
         txs[0] = dataclasses.replace(first, amount_cents=signed)
         editing.editing_field = ""
         preview = format_parse_preview(txs, editing.payload.get("warnings", []))
         sent = await update.message.reply_text(
-            "Monto actualizado. Confirmar antes de guardar:\n" + pre(preview),
+            truncate_pre(preview, prefix="Monto actualizado. Confirmar antes de guardar:\n"),
             parse_mode=ParseMode.HTML,
             reply_markup=confirm_expense_keyboard(editing.token, txs),
         )
@@ -123,7 +145,7 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await handle_inline_json_import(update, context, inline_json)
             return
 
-    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    await safe_chat_action(context.bot, chat_id, ChatAction.TYPING)
 
     try:
         cats_raw = await rt.firefly.list_categories()
@@ -208,12 +230,13 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not await guard_callback(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
     query = update.callback_query
-    assert query is not None
+    if query is None:
+        return
     await query.answer()
 
     parts = (query.data or "").split(":")
     if len(parts) < 3:
-        await query.edit_message_text("Accion invalida.")
+        await safe_edit_text(query, "Accion invalida.")
         return
 
     verb = parts[1]
@@ -223,28 +246,29 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     username = (query.from_user.username or "") if query.from_user else ""
     msg_id = query.message.message_id if query.message else None
 
-    is_terminal = verb in {"ok", "split", "cancel"}
     action, err = rt.pending_store.get(
         token,
         chat_id=chat_id,
         user_id=user_id,
         message_id=msg_id,
-        pop=is_terminal,
+        expected_kind="nl_confirm",
+        pop=(verb == "cancel"),
     )
     if err or action is None:
-        await query.edit_message_text(err or "Sesion expirada.")
+        await safe_edit_text(query, err or "Sesion expirada.")
         return
 
     txs: list[ParsedExpense] = action.payload["transactions"]
     warnings: list[str] = action.payload.get("warnings", [])
 
     if verb == "cancel":
-        await query.edit_message_text("Cancelado. No guarde nada.")
+        await safe_edit_text(query, "Cancelado. No guarde nada.")
         return
 
     if verb == "ecat":
         cats: list[str] = action.payload.get("categories", [])
-        await query.edit_message_text(
+        await safe_edit_text(
+            query,
             "Elegi la categoria:",
             reply_markup=category_picker_keyboard(token, cats),
         )
@@ -252,12 +276,17 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if verb == "scat" and len(parts) == 4:
         cats = action.payload.get("categories", [])
-        idx = int(parts[3])
+        try:
+            idx = int(parts[3])
+        except ValueError:
+            await safe_edit_text(query, "Categoria invalida.")
+            return
         new_cat = "" if idx < 0 else (cats[idx] if 0 <= idx < len(cats) else txs[0].category)
         txs[0] = dataclasses.replace(txs[0], category=new_cat)
         preview = format_parse_preview(txs, warnings)
-        await query.edit_message_text(
-            "Necesito confirmacion antes de guardar:\n" + pre(preview),
+        await safe_edit_text(
+            query,
+            truncate_pre(preview, prefix="Necesito confirmacion antes de guardar:\n"),
             parse_mode=ParseMode.HTML,
             reply_markup=confirm_expense_keyboard(token, txs),
         )
@@ -265,7 +294,8 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if verb == "eacc":
         aliases: list[str] = action.payload.get("aliases", [])
-        await query.edit_message_text(
+        await safe_edit_text(
+            query,
             "Elegi la cuenta origen:",
             reply_markup=account_picker_keyboard(token, aliases),
         )
@@ -273,28 +303,38 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if verb == "sacc" and len(parts) == 4:
         aliases = action.payload.get("aliases", [])
-        idx = int(parts[3])
+        try:
+            idx = int(parts[3])
+        except ValueError:
+            await safe_edit_text(query, "Cuenta invalida.")
+            return
         if 0 <= idx < len(aliases):
             txs[0] = dataclasses.replace(txs[0], account=aliases[idx])
         preview = format_parse_preview(txs, warnings)
-        await query.edit_message_text(
-            "Necesito confirmacion antes de guardar:\n" + pre(preview),
+        await safe_edit_text(
+            query,
+            truncate_pre(preview, prefix="Necesito confirmacion antes de guardar:\n"),
             parse_mode=ParseMode.HTML,
             reply_markup=confirm_expense_keyboard(token, txs),
         )
         return
 
     if verb == "eamt":
+        rt.pending_store.clear_editing_for(chat_id=chat_id, user_id=user_id)
         action.editing_field = "amount"
-        await query.edit_message_text(
-            "Escribi el nuevo monto en un mensaje (ej: 15000 o 12.5k)."
+        await safe_edit_text(
+            query,
+            "Escribi el nuevo monto en un mensaje (ej: 15000 o 12.5k), o toca Cancelar.",
+            reply_markup=edit_amount_keyboard(token),
         )
         return
 
     if verb == "back":
+        action.editing_field = ""
         preview = format_parse_preview(txs, warnings)
-        await query.edit_message_text(
-            "Necesito confirmacion antes de guardar:\n" + pre(preview),
+        await safe_edit_text(
+            query,
+            truncate_pre(preview, prefix="Necesito confirmacion antes de guardar:\n"),
             parse_mode=ParseMode.HTML,
             reply_markup=confirm_expense_keyboard(token, txs),
         )
@@ -305,24 +345,34 @@ async def on_nl_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if len(txs) == 1 and txs[0].installment_total > 1:
             to_save = expand_installments(txs[0], txs[0].installment_total)
     elif verb != "ok":
-        await query.edit_message_text("Opcion no reconocida.")
+        await safe_edit_text(query, "Opcion no reconocida.")
         return
 
+    action.in_flight = True
+    results: list[RecordResult] = []
+    errors: list[str] = []
     try:
-        results: list[RecordResult] = []
-        for item in to_save:
-            res = await rt.sync.record_expense(item)
-            results.append(res)
-            await _record_op(rt, res, chat_id=chat_id, user_id=user_id, username=username)
-    except Exception as exc:
-        log.exception("NL confirm fallo")
-        await query.edit_message_text(sanitize_error(exc))
+        for i, item in enumerate(to_save, 1):
+            try:
+                res = await rt.sync.record_expense(item)
+                results.append(res)
+                await _record_op(rt, res, chat_id=chat_id, user_id=user_id, username=username)
+            except Exception as exc:
+                log.exception("NL confirm fallo en item %d/%d", i, len(to_save))
+                errors.append(f"Item {i}/{len(to_save)}: {sanitize_error(exc)}")
+    finally:
+        action.in_flight = False
+
+    if not results and errors:
+        await safe_edit_text(query, errors[0])
         return
 
-    summary_text = "\n\n".join(r.summary() for r in results)
-    if len(summary_text) > 3600:
-        summary_text = summary_text[:3550] + "\n... (truncado)"
-    await query.edit_message_text(pre(summary_text), parse_mode=ParseMode.HTML)
+    rt.pending_store.delete(token)
+    summary_parts = [r.summary() for r in results]
+    if errors:
+        summary_parts.append("Errores parciales:\n" + "\n".join(errors))
+    summary_text = "\n\n".join(summary_parts)
+    await safe_edit_text(query, truncate_pre(summary_text), parse_mode=ParseMode.HTML)
 
 
 async def on_cat_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -330,12 +380,13 @@ async def on_cat_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await guard_callback(update, allowed_chats=rt.settings.allowed_chats, rate_limiter=rt.rate_limiter):
         return
     query = update.callback_query
-    assert query is not None
+    if query is None:
+        return
     await query.answer()
 
     parts = (query.data or "").split(":")
     if len(parts) < 3:
-        await query.edit_message_text("Opcion no reconocida.")
+        await safe_edit_text(query, "Opcion no reconocida.")
         return
 
     verb, token = parts[1], parts[2]
@@ -345,36 +396,46 @@ async def on_cat_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg_id = query.message.message_id if query.message else None
 
     action, err = rt.pending_store.get(
-        token, chat_id=chat_id, user_id=user_id, message_id=msg_id, pop=True
+        token,
+        chat_id=chat_id,
+        user_id=user_id,
+        message_id=msg_id,
+        expected_kind="nl_cat",
+        pop=(verb == "cancel"),
     )
     if err or action is None:
-        await query.edit_message_text(err or "Sesion expirada.")
+        await safe_edit_text(query, err or "Sesion expirada.")
         return
 
     if verb == "cancel":
-        await query.edit_message_text("Cancelado. No guarde nada.")
+        await safe_edit_text(query, "Cancelado. No guarde nada.")
         return
 
     parsed: ParsedExpense = action.payload["parsed"]
-    if verb == "create":
-        try:
-            await rt.firefly.get_or_create_category(parsed.category)
-        except Exception as exc:
-            log.exception("Error creando categoria")
-            await query.edit_message_text(sanitize_error(exc, prefix="Error creando categoria"))
-            return
-    elif verb == "skip":
-        parsed = dataclasses.replace(parsed, category="")
-    else:
-        await query.edit_message_text("Opcion no reconocida.")
-        return
-
+    action.in_flight = True
     try:
-        result = await rt.sync.record_expense(parsed)
-        await _record_op(rt, result, chat_id=chat_id, user_id=user_id, username=username)
-    except Exception as exc:
-        log.exception("Error guardando tras crear categoria")
-        await query.edit_message_text(sanitize_error(exc))
-        return
+        if verb == "create":
+            try:
+                await rt.firefly.get_or_create_category(parsed.category)
+            except Exception as exc:
+                log.exception("Error creando categoria")
+                await safe_edit_text(query, sanitize_error(exc, prefix="Error creando categoria"))
+                return
+        elif verb == "skip":
+            parsed = dataclasses.replace(parsed, category="")
+        else:
+            await safe_edit_text(query, "Opcion no reconocida.")
+            return
 
-    await query.edit_message_text(pre(result.summary()), parse_mode=ParseMode.HTML)
+        try:
+            result = await rt.sync.record_expense(parsed)
+            await _record_op(rt, result, chat_id=chat_id, user_id=user_id, username=username)
+        except Exception as exc:
+            log.exception("Error guardando tras crear categoria")
+            await safe_edit_text(query, sanitize_error(exc))
+            return
+        rt.pending_store.delete(token)
+    finally:
+        action.in_flight = False
+
+    await safe_edit_text(query, truncate_pre(result.summary()), parse_mode=ParseMode.HTML)

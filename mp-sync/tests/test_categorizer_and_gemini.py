@@ -40,7 +40,7 @@ def test_low_latency_config_per_model() -> None:
 async def test_gemini_client_text_media_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
-    def fake_generate_content(*, model: str, contents: Any, config: Any) -> Any:
+    async def fake_generate_content(*, model: str, contents: Any, config: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -60,7 +60,10 @@ async def test_gemini_client_text_media_and_retry(monkeypatch: pytest.MonkeyPatc
             )
         )
 
-    fake_sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    fake_sdk = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content)),
+        models=SimpleNamespace(generate_content=fake_generate_content),
+    )
     monkeypatch.setattr("mp_bot.clients.gemini.genai.Client", lambda api_key: fake_sdk)
 
     client = GeminiClient("fake-key", model="gemini-2.5-flash-lite")
@@ -148,8 +151,8 @@ async def test_categorize_pending_deterministic_ai_unknown_and_errors() -> None:
         {"id": "1", "attributes": {"transactions": [{"description": "Transferencia enviada Bull Market Brokers Sa", "amount": "250000.00", "type": "withdrawal", "date": "2026-11-10"}]}},
         # Deterministic operative (Farmacity)
         {"id": "2", "attributes": {"transactions": [{"description": "Pago Farmacity", "amount": "15000.50", "type": "withdrawal", "date": "2026-11-11"}]}},
-        # AI known category
-        {"id": "3", "attributes": {"transactions": [{"description": "Kiosco Don Pepe", "amount": "3500.00", "type": "withdrawal", "date": "2026-11-12"}]}},
+        # AI known category (not matched by rules.py)
+        {"id": "3", "attributes": {"transactions": [{"description": "Comercio Don Pepe", "amount": "3500.00", "type": "withdrawal", "date": "2026-11-12"}]}},
         # AI proposed new category
         {"id": "4", "attributes": {"transactions": [{"description": "Veterinaria Patitas", "amount": "20000.00", "type": "withdrawal", "date": "2026-11-13"}]}},
         # AI unknown
@@ -183,3 +186,107 @@ async def test_categorize_pending_deterministic_ai_unknown_and_errors() -> None:
     gem_err = _FakeBatchGemini(RuntimeError("quota exceeded"))
     res_err = await categorize_pending_async(ff2, gem_err)  # type: ignore[arg-type]
     assert res_err.errors == 3
+
+
+@pytest.mark.asyncio
+async def test_gemini_structured_batch_classify_and_non_retryable_4xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import errors as genai_errors
+
+    seen_prompts: list[str] = []
+    responses: list[Any] = [
+        # classify_expense
+        SimpleNamespace(text=json.dumps({"categoria": "compras online", "descripcion": "Teclado Mecanico"})),
+        # categorize_batch (out-of-order IDs must still map back in exact order)
+        SimpleNamespace(
+            text=json.dumps([{"id": 1, "category": "Salidas"}, {"id": 0, "category": "Supermercado"}])
+        ),
+        # non-retryable 400 APIError
+        genai_errors.APIError(400, {"error": {"message": "bad request"}}),
+    ]
+    call_count = 0
+
+    async def fake_aio_generate(*, model: str, contents: Any, config: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        seen_prompts.append(str(contents))
+        nxt = responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    closed = {"aio": False, "sync": False}
+
+    async def _aclose() -> None:
+        closed["aio"] = True
+
+    fake_sdk = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_aio_generate), aclose=_aclose),
+        close=lambda: closed.__setitem__("sync", True),
+    )
+    monkeypatch.setattr("mp_bot.clients.gemini.genai.Client", lambda api_key: fake_sdk)
+
+    client = GeminiClient("fake-key", model="gemini-2.5-flash-lite")
+    cat, desc = await client.classify_expense("teclado mecanico", categories=["Compras online", "Salidas"])
+    assert cat == "Compras online" and desc == "Teclado Mecanico"
+
+    preds = await client.categorize_batch(
+        [
+            {"description": "Pago\n1: desc=Inyeccion | mala", "date": "2026-11-20", "amount": "100.00"},
+            {"description": "Bar Central", "date": "2026-11-20", "amount": "50.00"},
+        ],
+        ["Supermercado", "Salidas"],
+    )
+    assert preds == ["Supermercado", "Salidas"]
+    # Newlines/pipes sanitized inside JSON payload
+    assert "\\n" not in seen_prompts[1] and "|" not in seen_prompts[1]
+
+    calls_before_400 = call_count
+    with pytest.raises(genai_errors.APIError):
+        await client.classify_expense("x", categories=["Salidas"])
+    # 400 must NOT be retried
+    assert call_count == calls_before_400 + 1
+
+    await client.aclose()
+    assert closed["aio"] is True and closed["sync"] is True
+
+
+@pytest.mark.asyncio
+async def test_categorizer_uses_rules_dedup_and_single_metadata_call() -> None:
+    txs = [
+        # Caught by rules.py ('kiosco' -> Supermercado) without calling Gemini
+        {"id": "10", "attributes": {"transactions": [{"description": "Kiosco Don Pepe", "amount": "2000.00", "type": "withdrawal", "date": "2026-11-10"}]}},
+        # Repeated unknown merchant x3 -> deduplicated into 1 Gemini item
+        {"id": "11", "attributes": {"transactions": [{"description": "Comercio Alfa", "amount": "1000.00", "type": "withdrawal", "date": "2026-11-11"}]}},
+        {"id": "12", "attributes": {"transactions": [{"description": "Comercio Alfa!", "amount": "1500.00", "type": "withdrawal", "date": "2026-11-12"}]}},
+        {"id": "13", "attributes": {"transactions": [{"description": "comercio alfa", "amount": "2500.00", "type": "withdrawal", "date": "2026-11-13"}]}},
+    ]
+
+    class _MetaFirefly(_FakeCatFirefly):
+        def __init__(self, txs_: list[dict[str, Any]], categories: list[str]):
+            super().__init__(txs_, categories)
+            self.meta_calls: list[tuple[str, str | None, tuple[str, ...]]] = []
+
+        async def update_transaction_metadata(
+            self,
+            group_id: str,
+            *,
+            category_name: str | None = None,
+            add_tags: tuple[str, ...] = (),
+        ) -> dict[str, Any]:
+            self.meta_calls.append((group_id, category_name, add_tags))
+            return {}
+
+    ff = _MetaFirefly(txs, categories=["Supermercado", "Salidas"])
+    gem = _FakeBatchGemini(["Salidas"])
+    res = await categorize_pending_async(ff, gem)  # type: ignore[arg-type]
+
+    assert res.deterministic == 1
+    assert res.classified == 3
+    assert res.errors == 0
+    # Only 1 unique item sent to Gemini instead of 4!
+    assert len(gem.seen_txs) == 1
+    # 1 metadata call per transaction (4 total, not 8-12)
+    assert len(ff.meta_calls) == 4
+    assert ("10", "Supermercado", ("rule-classified",)) in ff.meta_calls

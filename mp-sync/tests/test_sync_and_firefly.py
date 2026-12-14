@@ -176,3 +176,302 @@ def test_firefly_transaction_date_preserves_timestamp_and_handles_date_only() ->
     assert bad_time.startswith("2026-12-11T00:00:00")
 
     assert _firefly_transaction_date("not-a-date") == "not-a-date"
+
+
+@pytest.mark.asyncio
+async def test_find_transaction_id_by_external_id_exact_match_and_find_duplicate_pagination() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/search/transactions":
+            # Return a prefix/substring hit first and the exact match second
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "99",
+                            "attributes": {
+                                "transactions": [{"external_id": "mp-123456"}]
+                            },
+                        },
+                        {
+                            "id": "42",
+                            "attributes": {
+                                "transactions": [{"external_id": "mp-123"}]
+                            },
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/transactions":
+            page = int(request.url.params.get("page", "1"))
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "1",
+                                "attributes": {
+                                    "transactions": [
+                                        {"amount": "10.00", "description": "Otro", "external_id": ""}
+                                    ]
+                                },
+                            }
+                        ],
+                        "meta": {"pagination": {"total_pages": 2}},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "2",
+                            "attributes": {
+                                "transactions": [
+                                    {"amount": "50.00", "description": "Farmacia Central", "external_id": ""}
+                                ]
+                            },
+                        }
+                    ],
+                    "meta": {"pagination": {"total_pages": 2}},
+                },
+            )
+        return httpx.Response(404)
+
+    client = AsyncFireflyClient(
+        "http://firefly.test",
+        "token",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        assert await client.find_transaction_id_by_external_id("mp-123") == "42"
+        assert await client.find_transaction_id_by_external_id("mp-999") is None
+        # Duplicate is on page 2 -> must be detected via pagination
+        assert await client.find_duplicate("2026-11-20", -5000, "Farmacia Central") is True
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sync_permanent_4xx_does_not_block_retry_queue_and_cross_currency(tmp_path: Path) -> None:
+    class _SelectiveFirefly(_FakeFirefly):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_on_desc: dict[str, int] = {}
+
+        async def create_transaction(self, payload: dict[str, Any]) -> dict[str, Any]:
+            desc = payload["transactions"][0]["description"]
+            if desc in self.fail_on_desc:
+                code = self.fail_on_desc[desc]
+                raise FireflyError(f"HTTP {code}", status_code=code)
+            return await super().create_transaction(payload)
+
+    ledger = Ledger(tmp_path / "perm.sqlite")
+    ff = _SelectiveFirefly()
+    sync = SyncService(ledger=ledger, firefly=ff, asset_id=1, asset_accounts={"MP": 1})  # type: ignore[arg-type]
+
+    # Permanent 422 error -> marked permanent_error, NOT in get_unsynced()
+    ff.fail_on_desc["Bad Tx"] = 422
+    res_bad = await sync.record_expense(
+        ParsedExpense(amount_cents=-1000, description="Bad Tx", category="", date="2026-11-20", account="MP")
+    )
+    assert res_bad.row.sync_status == "permanent_error"
+    assert "422" in res_bad.message
+    assert ledger.stats()["unsynced"] == 0
+    assert ledger.get_unsynced() == []
+
+    # Transient 503 error -> marked failed, IS in get_unsynced() and retried later
+    ff.fail_on_desc["Temp Tx"] = 503
+    res_tmp = await sync.record_expense(
+        ParsedExpense(amount_cents=-2000, description="Temp Tx", category="", date="2026-11-20", account="MP")
+    )
+    assert res_tmp.row.sync_status == "failed"
+    assert ledger.stats()["unsynced"] == 1
+
+    del ff.fail_on_desc["Temp Tx"]
+    ok, failed = await sync.retry_sync()
+    assert ok == 1 and failed == 0
+
+    # Cross-currency same-day same-amount same-description -> distinct external_id, both synced
+    r_ars = await sync.record_expense(
+        ParsedExpense(amount_cents=-10000, description="Suscripcion", category="", date="2026-11-20", account="MP", currency="ARS")
+    )
+    r_usd = await sync.record_expense(
+        ParsedExpense(amount_cents=-10000, description="Suscripcion", category="", date="2026-11-20", account="MP", currency="USD")
+    )
+    assert r_ars.action == "created" and r_usd.action == "created"
+    assert r_ars.row.firefly_id != r_usd.row.firefly_id
+    assert r_ars.row.idempotency_key != r_usd.row.idempotency_key
+
+
+@pytest.mark.asyncio
+async def test_sync_concurrency_record_vs_retry_and_undo_local_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = Ledger(tmp_path / "race.sqlite")
+    ff = _FakeFirefly()
+    sync = SyncService(ledger=ledger, firefly=ff, asset_id=1, asset_accounts={"MP": 1})  # type: ignore[arg-type]
+
+    exp = ParsedExpense(amount_cents=-9000, description="Almuerzo", category="", date="2026-11-20", account="MP")
+    res_rec, (ret_ok, ret_fail) = await asyncio.gather(sync.record_expense(exp), sync.retry_sync())
+    assert ff.created_count == 1
+    assert res_rec.row.sync_status == "synced"
+    assert ret_ok == 0 and ret_fail == 0
+
+    # Simulate local SQLite delete failure after Firefly deletion succeeds
+    def _boom(_row_id: int) -> LedgerRow | None:
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(ledger, "delete_by_id", _boom)
+    removed, msg = await sync.undo_entry(res_rec.row._row_index)
+    assert removed is None
+    assert "fallo el borrado en el ledger local" in msg.lower()
+
+
+@pytest.mark.asyncio
+async def test_firefly_metadata_single_roundtrip_categories_cache_and_html_guard() -> None:
+    calls: list[tuple[str, str]] = []
+    fail_categories = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/api/v1/categories":
+            if fail_categories:
+                return httpx.Response(500, text="Server down")
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "1", "attributes": {"name": "Comida"}}],
+                    "meta": {"pagination": {"total_pages": None}},
+                },
+            )
+        if request.method == "POST" and request.url.path == "/api/v1/categories":
+            return httpx.Response(200, json={"data": {"id": "2", "attributes": {"name": "Nueva"}}})
+        if request.method == "GET" and request.url.path == "/api/v1/transactions/77":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "77",
+                        "attributes": {
+                            "transactions": [{"transaction_journal_id": "770", "tags": ["mercadopago"]}]
+                        },
+                    }
+                },
+            )
+        if request.method == "PUT" and request.url.path == "/api/v1/transactions/77":
+            return httpx.Response(200, json={"data": {"id": "77"}})
+        if request.method == "GET" and request.url.path == "/api/v1/accounts/99":
+            return httpx.Response(200, text="<html>Proxy Error</html>")
+        return httpx.Response(404)
+
+    client = AsyncFireflyClient(
+        "http://firefly.test",
+        "token",
+        retries=1,
+        categories_ttl_s=60.0,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        # 1. Categories cache: 2 calls -> only 1 HTTP GET (and handles total_pages=None)
+        c1 = await client.list_categories()
+        c2 = await client.list_categories()
+        assert len(c1) == 1 and len(c2) == 1
+        assert sum(1 for m, p in calls if m == "GET" and p == "/api/v1/categories") == 1
+
+        # Stale cache fallback when Firefly fails on force_refresh
+        fail_categories = True
+        c3 = await client.list_categories(force_refresh=True)
+        assert len(c3) == 1
+
+        # Creating a category invalidates cache
+        fail_categories = False
+        await client.get_or_create_category("Nueva")
+        await client.list_categories()
+        assert sum(1 for m, p in calls if m == "GET" and p == "/api/v1/categories") == 3
+
+        # 2. update_transaction_metadata: single GET + single PUT for category + 2 tags
+        await client.update_transaction_metadata(
+            77, category_name="Comida", add_tags=("rule-classified", "no-operativo")
+        )
+        assert sum(1 for m, p in calls if m == "GET" and p == "/api/v1/transactions/77") == 1
+        assert sum(1 for m, p in calls if m == "PUT" and p == "/api/v1/transactions/77") == 1
+
+        # 3. Non-JSON 200 response raises FireflyError instead of raw JSONDecodeError
+        with pytest.raises(FireflyError, match="no-JSON"):
+            await client.get_account(99)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_installment_group_persistence_and_group_undo(tmp_path: Path) -> None:
+    from mp_bot.domain.installments import expand_installments
+
+    ledger = Ledger(tmp_path / "inst.sqlite")
+    ff = _FakeFirefly()
+    sync = SyncService(ledger=ledger, firefly=ff, asset_id=1, asset_accounts={"MP": 1})  # type: ignore[arg-type]
+
+    base = ParsedExpense(
+        amount_cents=-30000,
+        description="Teclado",
+        category="Compras online",
+        date="2026-11-01",
+        account="MP",
+        installment_total=3,
+    )
+    parts = expand_installments(base, 3)
+    for part in parts:
+        res = await sync.record_expense(part)
+        assert res.action == "created"
+
+    group_id = parts[0].installment_group
+    saved = ledger.find_by_installment_group(group_id)
+    assert len(saved) == 3
+    assert [r.installment_current for r in saved] == [1, 2, 3]
+    assert all(r.installment_total == 3 for r in saved)
+
+    deleted, errors = await sync.undo_installment_group(group_id)
+    assert len(deleted) == 3
+    assert errors == []
+    assert len(ff.deleted_ids) == 3
+    assert ledger.find_by_installment_group(group_id) == []
+
+
+@pytest.mark.asyncio
+async def test_firefly_client_additional_endpoints_coverage() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "DELETE" and request.url.path == "/api/v1/transactions/55":
+            return httpx.Response(204)
+        if request.method == "GET" and request.url.path == "/api/v1/accounts":
+            return httpx.Response(200, json={"data": [{"id": "1", "attributes": {"type": "asset", "name": "MP"}}]})
+        if request.method == "GET" and request.url.path == "/api/v1/accounts/1":
+            return httpx.Response(200, json={"data": {"id": "1", "attributes": {"type": "asset"}}})
+        if request.method == "GET" and request.url.path == "/api/v1/accounts/404":
+            return httpx.Response(404)
+        if request.method == "POST" and request.url.path == "/api/v1/rules":
+            return httpx.Response(200, json={"data": {"id": "10", "attributes": {"title": "cafe -> Salidas"}}})
+        if request.method == "POST" and request.url.path == "/api/v1/rule-groups/3/trigger":
+            return httpx.Response(204)
+        if request.method == "GET" and request.url.path == "/api/v1/search/transactions":
+            return httpx.Response(200, json={"data": [{"id": "99"}], "meta": {"pagination": {"total_pages": 1}}})
+        return httpx.Response(404)
+
+    client = AsyncFireflyClient("http://firefly.test", "token", transport=httpx.MockTransport(handler))
+    try:
+        await client.delete_transaction(55)
+        assets = await client.list_asset_accounts()
+        assert len(assets) == 1
+        assert (await client.get_account(1)) is not None
+        assert (await client.get_account(404)) is None
+        rule = await client.create_keyword_to_category_rule(3, "cafe", "Salidas")
+        assert rule["id"] == "10"
+        await client.trigger_rule_group(3, start_date="2026-11-01", end_date="2026-11-30")
+        found = await client.search_transactions("tag_is:mp", limit=10)
+        assert len(found) == 1 and found[0]["id"] == "99"
+    finally:
+        await client.aclose()

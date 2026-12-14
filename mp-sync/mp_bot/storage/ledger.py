@@ -5,6 +5,7 @@ import csv
 import logging
 import sqlite3
 import unicodedata
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -27,7 +28,8 @@ _LEDGER_SELECT_COLS = (
     "id, date, description, amount, amount_cents, category, account, "
     "account_dest, currency, tx_type, source, firefly_id, "
     "tx_fingerprint, idempotency_key, sync_status, "
-    "operation_id, tipo_flujo, etiqueta_normalizada, es_gasto_operativo, saldo_posterior_cents"
+    "operation_id, tipo_flujo, etiqueta_normalizada, es_gasto_operativo, "
+    "saldo_posterior_cents, installment_group, installment_current, installment_total"
 )
 
 _FILLER = frozenset(
@@ -115,13 +117,12 @@ class Ledger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     @contextmanager
-    def _db(self):
+    def _db(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
             with conn:
@@ -131,7 +132,16 @@ class Ledger:
 
     def _init_db(self) -> None:
         with self._db() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             apply_schema_and_migrations(conn)
+
+    def checkpoint(self) -> None:
+        """Consolidate WAL file cleanly before shutdown."""
+        try:
+            with self._db() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as exc:
+            log.debug("WAL checkpoint omitido: %s", exc)
 
     @staticmethod
     def _row_to_ledger_row(row: sqlite3.Row) -> LedgerRow:
@@ -170,6 +180,9 @@ class Ledger:
                 else True
             ),
             saldo_posterior_cents=row["saldo_posterior_cents"],
+            installment_group=(row["installment_group"] or "").strip(),
+            installment_current=int(row["installment_current"] or 0),
+            installment_total=int(row["installment_total"] or 0),
         )
 
     def _migrate_legacy_csv(self) -> None:
@@ -193,7 +206,9 @@ class Ledger:
                     fingerprint = generate_fingerprint(
                         date_str, amt_cents, desc_str, currency=currency
                     )
-                    idempotency_key = generate_idempotency_key(date_str, amt_cents, desc_str)
+                    idempotency_key = generate_idempotency_key(
+                        date_str, amt_cents, desc_str, currency=currency
+                    )
                     rows.append(
                         (
                             date_str,
@@ -232,7 +247,9 @@ class Ledger:
         with self._db() as conn:
             entry_count = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
             unsynced = conn.execute(
-                "SELECT COUNT(*) FROM ledger_entries WHERE sync_status IN ('pending', 'failed')"
+                "SELECT COUNT(*) FROM ledger_entries "
+                "WHERE sync_status IN ('pending', 'failed') "
+                "AND (firefly_id IS NULL OR firefly_id = '')"
             ).fetchone()[0]
             import_count = conn.execute("SELECT COUNT(*) FROM import_batches").fetchone()[0]
             import_errors = conn.execute(
@@ -252,7 +269,8 @@ class Ledger:
                 SELECT {_LEDGER_SELECT_COLS}
                 FROM ledger_entries
                 WHERE sync_status IN ('pending', 'failed')
-                ORDER BY id ASC
+                  AND (firefly_id IS NULL OR firefly_id = '')
+                ORDER BY CASE WHEN sync_status = 'pending' THEN 0 ELSE 1 END, id ASC
                 LIMIT ?
                 """,
                 (max(1, min(limit, 100)),),
@@ -386,7 +404,8 @@ class Ledger:
                 "INSERT INTO import_batches (filename, source_format) VALUES (?, ?)",
                 (filename, source_format),
             )
-            assert cur.lastrowid is not None
+            if cur.lastrowid is None:
+                raise RuntimeError("SQLite no devolvio lastrowid al crear import_batches")
             return ImportBatch(id=int(cur.lastrowid), filename=filename)
 
     def finish_import(
@@ -497,6 +516,18 @@ class Ledger:
             ).fetchone()
         return self._row_to_ledger_row(row) if row is not None else None
 
+    def find_by_installment_group(self, group_id: str) -> list[LedgerRow]:
+        gid = (group_id or "").strip()
+        if not gid:
+            return []
+        with self._db() as conn:
+            rows = conn.execute(
+                f"SELECT {_LEDGER_SELECT_COLS} FROM ledger_entries "
+                "WHERE installment_group = ? ORDER BY installment_current ASC, id ASC",
+                (gid,),
+            ).fetchall()
+        return [self._row_to_ledger_row(r) for r in rows]
+
     def find_match(
         self,
         amount_cents: int,
@@ -562,7 +593,7 @@ class Ledger:
                 row.date, row.amount_cents, row.description, currency=row.currency
             )
             idempotency_key = row.idempotency_key or generate_idempotency_key(
-                row.date, row.amount_cents, row.description
+                row.date, row.amount_cents, row.description, currency=row.currency
             )
             op_id_db = None
 
@@ -573,8 +604,9 @@ class Ledger:
                 (date, description, amount, amount_cents, category, account, account_dest,
                  currency, tx_type, source, firefly_id, tx_fingerprint, idempotency_key,
                  sync_status, operation_id, tipo_flujo, etiqueta_normalizada,
-                 es_gasto_operativo, saldo_posterior_cents)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 es_gasto_operativo, saldo_posterior_cents,
+                 installment_group, installment_current, installment_total)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row.date,
@@ -596,6 +628,9 @@ class Ledger:
                     row.etiqueta_normalizada,
                     1 if row.es_gasto_operativo else 0,
                     row.saldo_posterior_cents,
+                    row.installment_group,
+                    row.installment_current,
+                    row.installment_total,
                 ),
             )
             if cur.rowcount and cur.lastrowid:
@@ -640,6 +675,9 @@ class Ledger:
             "etiqueta_normalizada",
             "es_gasto_operativo",
             "saldo_posterior_cents",
+            "installment_group",
+            "installment_current",
+            "installment_total",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if "amount_cents" in updates and "amount" not in updates:
@@ -659,24 +697,20 @@ class Ledger:
             log.warning("update_row: id inexistente %s", row_index)
 
     def delete_by_id(self, row_id: int) -> LedgerRow | None:
-        """Delete a specific ledger entry by ID and return it, or None if missing."""
+        """Atomically delete a specific ledger entry by ID and return it, or None if missing."""
         with self._db() as conn:
             row = conn.execute(
-                f"SELECT {_LEDGER_SELECT_COLS} FROM ledger_entries WHERE id = ?",
+                f"DELETE FROM ledger_entries WHERE id = ? RETURNING {_LEDGER_SELECT_COLS}",
                 (row_id,),
             ).fetchone()
-            if row is None:
-                return None
-            conn.execute("DELETE FROM ledger_entries WHERE id = ?", (row_id,))
-            return self._row_to_ledger_row(row)
+            return self._row_to_ledger_row(row) if row is not None else None
 
     def delete_last(self) -> LedgerRow | None:
-        """Delete the most recent ledger entry and return it, or None if empty."""
+        """Atomically delete the most recent ledger entry and return it, or None if empty."""
         with self._db() as conn:
             row = conn.execute(
-                f"SELECT {_LEDGER_SELECT_COLS} FROM ledger_entries ORDER BY id DESC LIMIT 1"
+                f"DELETE FROM ledger_entries "
+                f"WHERE id = (SELECT id FROM ledger_entries ORDER BY id DESC LIMIT 1) "
+                f"RETURNING {_LEDGER_SELECT_COLS}"
             ).fetchone()
-            if row is None:
-                return None
-            conn.execute("DELETE FROM ledger_entries WHERE id = ?", (row["id"],))
-            return self._row_to_ledger_row(row)
+            return self._row_to_ledger_row(row) if row is not None else None

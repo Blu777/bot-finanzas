@@ -15,7 +15,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
 from mp_bot.bot.context import get_runtime
-from mp_bot.bot.formatting import code, sanitize_error, send_chunked_pre
+from mp_bot.bot.formatting import code, safe_chat_action, sanitize_error, send_chunked_pre
 from mp_bot.bot.handlers.expenses import send_confirmation_prompt
 from mp_bot.bot.security import guard_message
 from mp_bot.services.categorizer import categorize_pending_async
@@ -79,7 +79,8 @@ async def _run_json_or_csv_import(
 ) -> None:
     rt = get_runtime(context)
     msg = update.message
-    assert msg is not None
+    if msg is None:
+        return
     try:
         importer = import_mp_json_file_async if is_json else import_csv_file_async
         result = await importer(
@@ -89,6 +90,7 @@ async def _run_json_or_csv_import(
             asset_accounts=rt.settings.asset_accounts,
             currency=rt.settings.currency,
             ledger=rt.ledger,
+            sync_service=rt.sync,
             max_rows=rt.settings.max_import_rows,
         )
     except ValueError as exc:
@@ -128,8 +130,9 @@ async def handle_inline_json_import(
     json_payload: str,
 ) -> None:
     msg = update.message
-    assert msg is not None
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    if msg is None:
+        return
+    await safe_chat_action(context.bot, msg.chat_id, ChatAction.TYPING)
     await msg.reply_text("Recibi un bloque JSON. Procesando...")
     with tempfile.TemporaryDirectory() as td:
         target = Path(td) / "inline_import.json"
@@ -172,13 +175,21 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     is_json = lower_name.endswith(".json")
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    await safe_chat_action(context.bot, msg.chat_id, ChatAction.TYPING)
     await msg.reply_text(f"Recibi {code(name)}. Procesando...", parse_mode=ParseMode.HTML)
 
     with tempfile.TemporaryDirectory() as td:
         target = Path(td) / name
-        tg_file = await doc.get_file()
-        await tg_file.download_to_drive(custom_path=str(target))
+        try:
+            tg_file = await doc.get_file()
+            await tg_file.download_to_drive(custom_path=str(target))
+        except Exception as exc:
+            log.exception("Error descargando documento %s", name)
+            await msg.reply_text(sanitize_error(exc, prefix="No se pudo descargar el archivo"))
+            return
+        if target.stat().st_size == 0:
+            await msg.reply_text("El archivo esta vacio.")
+            return
         if target.stat().st_size > rt.settings.max_upload_bytes:
             await msg.reply_text("El archivo descargado supera el limite maximo permitido.")
             return
@@ -197,16 +208,26 @@ async def _handle_pdf_receipt(
 ) -> None:
     rt = get_runtime(context)
     msg = update.message
-    assert msg is not None and msg.document is not None
+    if msg is None or msg.document is None:
+        return
     if rt.gemini is None:
         await msg.reply_text("GEMINI_API_KEY no configurada para analizar PDFs.")
         return
 
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    await safe_chat_action(context.bot, msg.chat_id, ChatAction.TYPING)
     await msg.reply_text(f"Analizando comprobante {code(name)}...", parse_mode=ParseMode.HTML)
     try:
         tg_file = await msg.document.get_file()
         raw_bytes = bytes(await tg_file.download_as_bytearray())
+        if not raw_bytes:
+            await msg.reply_text("El archivo PDF esta vacio.")
+            return
+        if len(raw_bytes) > rt.settings.max_upload_bytes:
+            await msg.reply_text("El PDF supera el limite maximo permitido.")
+            return
+        if not raw_bytes.startswith(b"%PDF-"):
+            await msg.reply_text("El archivo no parece ser un PDF valido.")
+            return
         cats = [c["attributes"]["name"] for c in await rt.firefly.list_categories()]
         parsed = await rt.gemini.parse_media_expense(
             raw_bytes,

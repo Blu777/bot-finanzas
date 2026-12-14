@@ -65,6 +65,9 @@ class LedgerRow:
     etiqueta_normalizada: str = ""
     es_gasto_operativo: bool = True
     saldo_posterior_cents: int | None = None
+    installment_group: str = ""
+    installment_current: int = 0
+    installment_total: int = 0
 
     @property
     def amount(self) -> float:
@@ -150,3 +153,4 @@ class PendingAction:
     created_at: float
     payload: dict[str, Any]
     editing_field: str = ""  # "" | "amount"
+    in_flight: bool = False

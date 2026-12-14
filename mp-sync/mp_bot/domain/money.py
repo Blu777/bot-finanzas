@@ -2,13 +2,28 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+_MAX_AMOUNT_UNITS = Decimal("1000000000000")  # 1e12 units max (anti-DoS)
+
+
+def _is_valid_thousands_group(parts: list[str]) -> bool:
+    return (
+        len(parts) >= 2
+        and all(p.isdigit() for p in parts)
+        and 1 <= len(parts[0]) <= 3
+        and parts[0] != "0"
+        and all(len(p) == 3 for p in parts[1:])
+    )
+
 
 def decimal_to_cents(d: Decimal) -> int:
     """Convert Decimal to integer cents with deterministic ROUND_HALF_UP."""
+    if not d.is_finite():
+        raise ValueError(f"Monto no finito: {d!r}")
     return int((d * Decimal(100)).to_integral_value(rounding=ROUND_HALF_UP))
 
 
@@ -47,41 +62,48 @@ def parse_amount_to_cents(raw: str) -> int | None:
     if s[0] in "+-":
         sign_prefix = s[0]
         s = s[1:]
-    if not s or s[0] in "+-":
+    if not s or s[0] in "+-" or "e" in s:
         return None
 
     # Handle comma vs dot decimal/thousands separators
     if "," in s and "." in s:
         # 1.250,50 -> 1250.50 (comma is decimal); 1,250.50 -> 1250.50 (dot is decimal)
         if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
+            int_part, _, frac_part = s.rpartition(",")
+            int_parts = int_part.split(".")
+            if not (_is_valid_thousands_group(int_parts) and frac_part.isdigit()):
+                return None
+            s = f"{''.join(int_parts)}.{frac_part}"
         else:
-            s = s.replace(",", "")
+            int_part, _, frac_part = s.rpartition(".")
+            int_parts = int_part.split(",")
+            if not (_is_valid_thousands_group(int_parts) and frac_part.isdigit()):
+                return None
+            s = f"{''.join(int_parts)}.{frac_part}"
     elif "," in s:
         parts = s.split(",")
-        if (
-            multiplier == 1
-            and len(parts[-1]) == 3
-            and all(p.isdigit() for p in parts)
-            and parts[0] != "0"
-        ):
+        if multiplier == 1 and _is_valid_thousands_group(parts):
             s = "".join(parts)
+        elif len(parts) == 2 and (parts[0].isdigit() or parts[0] == "") and parts[1].isdigit():
+            s = f"{parts[0]}.{parts[1]}"
         else:
-            s = s.replace(",", ".")
+            return None
     elif "." in s:
         parts = s.split(".")
-        if (
-            multiplier == 1
-            and len(parts[-1]) == 3
-            and all(p.isdigit() for p in parts)
-            and parts[0] != "0"
-        ):
+        if multiplier == 1 and _is_valid_thousands_group(parts):
             s = "".join(parts)
+        elif not (len(parts) == 2 and (parts[0].isdigit() or parts[0] == "") and parts[1].isdigit()):
+            return None
 
     try:
         decimal_val = Decimal(f"{sign_prefix}{s}")
-        return int((decimal_val * Decimal(100) * Decimal(multiplier)).to_integral_value(rounding=ROUND_HALF_UP))
-    except (InvalidOperation, ValueError):
+        if not decimal_val.is_finite():
+            return None
+        scaled = decimal_val * Decimal(multiplier)
+        if abs(scaled) > _MAX_AMOUNT_UNITS:
+            return None
+        return int((scaled * Decimal(100)).to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError):
         return None
 
 
@@ -98,6 +120,8 @@ def amount_to_cents(value: str | int | float | Decimal | None) -> int:
     if isinstance(value, Decimal):
         return decimal_to_cents(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Monto no finito: {value!r}")
         return decimal_to_cents(Decimal(str(value)))
 
     raw = str(value).strip()
@@ -108,10 +132,7 @@ def amount_to_cents(value: str | int | float | Decimal | None) -> int:
     if parsed is not None:
         return parsed
 
-    try:
-        return decimal_to_cents(Decimal(raw))
-    except InvalidOperation as exc:
-        raise ValueError(f"Monto invalido: {raw!r}") from exc
+    raise ValueError(f"Monto invalido: {raw!r}")
 
 
 def cents_to_decimal(cents: int) -> Decimal:
@@ -182,10 +203,11 @@ def generate_idempotency_key(
     cents: int,
     description: str,
     *,
+    currency: str = "",
     salt: str = "",
 ) -> str:
     """Generate deterministic 32-char SHA256 idempotency key for Firefly external_id."""
-    fingerprint = generate_fingerprint(date_str, cents, description)
+    fingerprint = generate_fingerprint(date_str, cents, description, currency=currency)
     if salt:
         fingerprint = f"{fingerprint}|{salt}"
     return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:32]

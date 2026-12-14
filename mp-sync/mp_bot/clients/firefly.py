@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -25,6 +26,13 @@ class FireflyError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
 
+    @property
+    def is_retryable(self) -> bool:
+        """True for network errors, 429, or 5xx; False for permanent 4xx validation/auth errors."""
+        if self.status_code is None:
+            return True
+        return self.status_code in _RETRYABLE_STATUSES or self.status_code >= 500
+
 
 class AsyncFireflyClient:
     """Async Firefly III client with safe retries (never retries POST) and clean lifecycle."""
@@ -36,12 +44,16 @@ class AsyncFireflyClient:
         *,
         timeout: float = 20.0,
         retries: int = 3,
+        categories_ttl_s: float = 300.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.base = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
         self._retries = max(1, retries)
+        self._categories_ttl_s = max(0.0, categories_ttl_s)
+        self._categories_cache: list[dict[str, Any]] | None = None
+        self._categories_cached_at: float = 0.0
         self._client = httpx.AsyncClient(
             base_url=self.base,
             timeout=httpx.Timeout(timeout),
@@ -60,6 +72,33 @@ class AsyncFireflyClient:
             headers["Content-Type"] = "application/json"
         return headers
 
+    @staticmethod
+    def _retry_delay(attempt: int, resp: httpx.Response | None = None) -> float:
+        if resp is not None and resp.status_code == 429:
+            retry_after = (resp.headers.get("Retry-After") or "").strip()
+            if retry_after:
+                try:
+                    return max(0.1, min(30.0, float(retry_after)))
+                except ValueError:
+                    pass
+        return float(min(8.0, 0.8 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25))
+
+    @staticmethod
+    def _parse_json(resp: httpx.Response, context: str) -> dict[str, Any]:
+        try:
+            parsed = resp.json()
+        except ValueError as exc:
+            raise FireflyError(
+                f"{context}: respuesta no-JSON (HTTP {resp.status_code}): {resp.text[:200]}",
+                status_code=resp.status_code,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise FireflyError(
+                f"{context}: JSON inesperado ({type(parsed).__name__})",
+                status_code=resp.status_code,
+            )
+        return parsed
+
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         method_upper = method.upper()
         max_attempts = self._retries if method_upper in _IDEMPOTENT_METHODS else 1
@@ -69,7 +108,7 @@ class AsyncFireflyClient:
             try:
                 resp = await self._client.request(method_upper, path, **kwargs)
                 if resp.status_code in _RETRYABLE_STATUSES and attempt < max_attempts:
-                    delay = min(8.0, 0.8 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25)
+                    delay = self._retry_delay(attempt, resp)
                     log.warning(
                         "Firefly %s %s -> %d (attempt %d/%d), retrying in %.1fs",
                         method_upper,
@@ -86,7 +125,7 @@ class AsyncFireflyClient:
                 last_exc = exc
                 if attempt >= max_attempts:
                     break
-                delay = min(8.0, 0.8 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25)
+                delay = self._retry_delay(attempt)
                 log.warning(
                     "Firefly %s %s network error (attempt %d/%d): %s",
                     method_upper,
@@ -107,7 +146,7 @@ class AsyncFireflyClient:
             raise FireflyError(
                 f"GET {path} -> {r.status_code}: {r.text[:300]}", status_code=r.status_code
             )
-        return r.json()
+        return self._parse_json(r, f"GET {path}")
 
     async def _post(
         self,
@@ -132,7 +171,7 @@ class AsyncFireflyClient:
             )
         if not r.content:
             return {}
-        return r.json()
+        return self._parse_json(r, f"POST {path}")
 
     async def _put(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         r = await self._request(
@@ -142,7 +181,7 @@ class AsyncFireflyClient:
             raise FireflyError(
                 f"PUT {path} -> {r.status_code}: {r.text[:300]}", status_code=r.status_code
             )
-        return r.json()
+        return self._parse_json(r, f"PUT {path}")
 
     async def _delete(self, path: str) -> None:
         r = await self._request("DELETE", path, headers=self._headers())
@@ -151,16 +190,26 @@ class AsyncFireflyClient:
                 f"DELETE {path} -> {r.status_code}: {r.text[:300]}", status_code=r.status_code
             )
 
-    async def _paginate(self, path: str, *, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    async def _paginate(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
         page = 1
         query = dict(params or {})
         items: list[dict[str, Any]] = []
-        while True:
+        while page <= max_pages:
             query["page"] = page
             data = await self._get(path, params=query)
-            items.extend(data.get("data", []))
+            batch = data.get("data") or []
+            if not batch:
+                break
+            items.extend(batch)
             meta = data.get("meta", {}).get("pagination", {})
-            if page >= int(meta.get("total_pages", page)):
+            total_pages = int(meta.get("total_pages") or page)
+            if page >= total_pages:
                 break
             page += 1
         return items
@@ -178,23 +227,28 @@ class AsyncFireflyClient:
                 f"GET /api/v1/accounts/{account_id} -> {r.status_code}: {r.text[:300]}",
                 status_code=r.status_code,
             )
-        return r.json().get("data")
+        return self._parse_json(r, f"GET /api/v1/accounts/{account_id}").get("data")
 
     # ---------- transactions ----------
     async def find_transaction_id_by_external_id(self, external_id: str) -> str | None:
-        """Search Firefly by external_id and return the transaction group ID if found."""
-        if not external_id:
+        """Search Firefly by external_id and return the transaction group ID on exact match."""
+        target = (external_id or "").strip()
+        if not target:
             return None
+        escaped = target.replace("\\", "\\\\").replace('"', '\\"')
         data = await self._get(
             "/api/v1/search/transactions",
-            params={"query": f'external_id:"{external_id}"'},
+            params={"query": f'external_id:"{escaped}"'},
             accept="application/json",
         )
         items = data.get("data", [])
-        if not items:
-            return None
-        tx_id = str(items[0].get("id") or "").strip()
-        return tx_id or None
+        for item in items:
+            journals = item.get("attributes", {}).get("transactions", [])
+            if any(str(j.get("external_id") or "").strip() == target for j in journals):
+                tx_id = str(item.get("id") or "").strip()
+                if tx_id:
+                    return tx_id
+        return None
 
     async def transaction_exists(self, external_id: str) -> bool:
         return (await self.find_transaction_id_by_external_id(external_id)) is not None
@@ -205,7 +259,7 @@ class AsyncFireflyClient:
         start = (date_obj - timedelta(days=2)).date().isoformat()
         end = (date_obj + timedelta(days=2)).date().isoformat()
 
-        data = await self._get(
+        items = await self._paginate(
             "/api/v1/transactions",
             params={"start": start, "end": end, "limit": 100},
         )
@@ -237,7 +291,7 @@ class AsyncFireflyClient:
         mp_words = {w for w in desc_lower.split() if len(w) > 3 and w not in ignore}
 
         candidates: list[str] = []
-        for tx in data.get("data", []):
+        for tx in items:
             for journal in tx.get("attributes", {}).get("transactions", []):
                 ext_id = str(journal.get("external_id") or "").strip()
                 if ext_id.startswith("mp-"):
@@ -266,57 +320,93 @@ class AsyncFireflyClient:
     async def delete_transaction(self, group_id: str | int) -> None:
         await self._delete(f"/api/v1/transactions/{group_id}")
 
-    async def search_transactions(self, query: str, limit: int = 200) -> list[dict[str, Any]]:
+    async def search_transactions(
+        self, query: str, limit: int = 200, *, max_pages: int = 100
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         page = 1
-        while True:
+        while page <= max_pages:
             data = await self._get(
                 "/api/v1/search/transactions",
                 params={"query": query, "page": page},
                 accept="application/json",
             )
-            out.extend(data.get("data", []))
+            batch = data.get("data") or []
+            if not batch:
+                break
+            out.extend(batch)
             meta = data.get("meta", {}).get("pagination", {})
-            if page >= int(meta.get("total_pages", page)) or len(out) >= limit:
+            total_pages = int(meta.get("total_pages") or page)
+            if page >= total_pages or len(out) >= limit:
                 break
             page += 1
         return out[:limit]
 
-    async def update_transaction_category(self, group_id: str | int, category_name: str) -> dict[str, Any]:
+    async def update_transaction_metadata(
+        self,
+        group_id: str | int,
+        *,
+        category_name: str | None = None,
+        add_tags: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Update category and/or append tags in a single GET + PUT roundtrip."""
+        if not category_name and not add_tags:
+            return {}
         data = await self._get(f"/api/v1/transactions/{group_id}")
         journals = data["data"]["attributes"]["transactions"]
-        new_txs = [
-            {
-                "transaction_journal_id": j["transaction_journal_id"],
-                "category_name": category_name,
-            }
-            for j in journals
-        ]
+        new_txs: list[dict[str, Any]] = []
+        for j in journals:
+            entry: dict[str, Any] = {"transaction_journal_id": j["transaction_journal_id"]}
+            changed = False
+            if category_name:
+                entry["category_name"] = category_name
+                changed = True
+            if add_tags:
+                existing = list(j.get("tags") or [])
+                merged = list(existing)
+                for tag in add_tags:
+                    if tag and tag not in merged:
+                        merged.append(tag)
+                if merged != existing:
+                    entry["tags"] = merged
+                    changed = True
+            if changed:
+                new_txs.append(entry)
+        if not new_txs:
+            return {}
         payload = {"apply_rules": False, "fire_webhooks": False, "transactions": new_txs}
         return await self._put(f"/api/v1/transactions/{group_id}", payload)
 
+    async def update_transaction_category(self, group_id: str | int, category_name: str) -> dict[str, Any]:
+        return await self.update_transaction_metadata(group_id, category_name=category_name)
+
     async def add_tag(self, group_id: str | int, tag: str) -> None:
-        data = await self._get(f"/api/v1/transactions/{group_id}")
-        journals = data["data"]["attributes"]["transactions"]
-        new_txs = []
-        for j in journals:
-            existing = list(j.get("tags") or [])
-            if tag in existing:
-                continue
-            new_txs.append(
-                {
-                    "transaction_journal_id": j["transaction_journal_id"],
-                    "tags": [*existing, tag],
-                }
-            )
-        if not new_txs:
-            return
-        payload = {"apply_rules": False, "fire_webhooks": False, "transactions": new_txs}
-        await self._put(f"/api/v1/transactions/{group_id}", payload)
+        await self.update_transaction_metadata(group_id, add_tags=(tag,))
 
     # ---------- categories ----------
-    async def list_categories(self) -> list[dict[str, Any]]:
-        return await self._paginate("/api/v1/categories")
+    def invalidate_categories_cache(self) -> None:
+        self._categories_cache = None
+        self._categories_cached_at = 0.0
+
+    async def list_categories(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._categories_ttl_s > 0
+            and self._categories_cache is not None
+            and (now - self._categories_cached_at) < self._categories_ttl_s
+        ):
+            return list(self._categories_cache)
+        try:
+            cats = await self._paginate("/api/v1/categories")
+        except FireflyError:
+            if self._categories_cache is not None:
+                log.warning("Firefly fallo en list_categories; usando cache en memoria.")
+                return list(self._categories_cache)
+            raise
+        self._categories_cache = list(cats)
+        self._categories_cached_at = now
+        return cats
 
     async def get_category_by_name(self, name: str) -> dict[str, Any] | None:
         for c in await self.list_categories():
@@ -328,7 +418,17 @@ class AsyncFireflyClient:
         existing = await self.get_category_by_name(name)
         if existing:
             return existing
-        return (await self._post("/api/v1/categories", {"name": name}))["data"]
+        try:
+            created = (await self._post("/api/v1/categories", {"name": name}))["data"]
+        except FireflyError as exc:
+            if exc.status_code == 422:
+                self.invalidate_categories_cache()
+                existing_retry = await self.get_category_by_name(name)
+                if existing_retry:
+                    return existing_retry
+            raise
+        self.invalidate_categories_cache()
+        return dict(created)
 
     # ---------- rule groups & rules ----------
     async def list_rule_groups(self) -> list[dict[str, Any]]:
@@ -338,12 +438,13 @@ class AsyncFireflyClient:
         for g in await self.list_rule_groups():
             if g["attributes"]["title"].lower() == title.lower():
                 return g
-        return (
+        created = (
             await self._post(
                 "/api/v1/rule-groups",
                 {"title": title, "description": "Reglas creadas por mp-bot", "active": True},
             )
         )["data"]
+        return dict(created)
 
     async def list_rules(self, rule_group_id: str | int | None = None) -> list[dict[str, Any]]:
         if rule_group_id is not None:
@@ -385,7 +486,8 @@ class AsyncFireflyClient:
                 }
             ],
         }
-        return (await self._post("/api/v1/rules", payload))["data"]
+        created = (await self._post("/api/v1/rules", payload))["data"]
+        return dict(created)
 
     async def find_rule_by_title(self, rule_group_id: str | int, title: str) -> dict[str, Any] | None:
         for r in await self.list_rules(rule_group_id):

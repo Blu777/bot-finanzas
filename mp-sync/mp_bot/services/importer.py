@@ -142,7 +142,16 @@ def _build_ledger_row(
 
 def load_csv_rows(csv_path: str | Path, *, max_rows: int = 5000) -> tuple[list[dict[str, Any]], str]:
     path = Path(csv_path)
-    text = path.read_text(encoding="utf-8-sig")
+    raw_bytes = path.read_bytes()
+    text: str | None = None
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("No se pudo decodificar el archivo CSV.")
     dialect = _detect_dialect(text)
     reader = csv.reader(io.StringIO(text), dialect=dialect)
     raw_rows = [[cell.strip() for cell in row] for row in reader if any(cell.strip() for cell in row)]
@@ -266,6 +275,7 @@ async def _ingest_rows_async(
     asset_accounts: dict[str, int] | None = None,
     currency: str = "ARS",
     ledger: Ledger | None = None,
+    sync_service: SyncService | None = None,
     default_account: str = DEFAULT_MP_ACCOUNT,
     source_tag: str = "import_csv",
     dedup_by_operation_id_only: bool = True,
@@ -277,7 +287,7 @@ async def _ingest_rows_async(
         if (ledger and not dry_run)
         else None
     )
-    sync = (
+    sync = sync_service or (
         SyncService(
             ledger=ledger,
             firefly=client,
@@ -288,6 +298,7 @@ async def _ingest_rows_async(
         if (client is not None and ledger is not None)
         else None
     )
+    row_lock = sync.lock if sync is not None else asyncio.Lock()
 
     for i, row in enumerate(rows, 1):
         eid = str(row.get("Operation_ID") or row.get("External_ID") or "").strip()
@@ -309,107 +320,136 @@ async def _ingest_rows_async(
 
         res.by_tipo_flujo[lr.tipo_flujo] = res.by_tipo_flujo.get(lr.tipo_flujo, 0) + 1
 
-        existing_local = (
-            await asyncio.to_thread(ledger.find_by_operation_id, lr.operation_id)
-            if (ledger and lr.operation_id)
-            else None
-        )
-        if existing_local is not None:
-            already_done = (
+        if dry_run:
+            existing_local = (
+                await asyncio.to_thread(ledger.find_by_operation_id, lr.operation_id)
+                if (ledger and lr.operation_id)
+                else None
+            )
+            if existing_local is not None and (
                 client is None
                 or existing_local.sync_status in {"synced", "local_only"}
                 or bool(existing_local.firefly_id)
-            )
-            if already_done:
+            ):
                 res.skipped += 1
-                if ledger and batch:
-                    await asyncio.to_thread(
-                        ledger.record_import_row, batch.id, i, row, status="skipped"
-                    )
-                continue
-
-        if dry_run:
-            res.created += 1
+            else:
+                res.created += 1
             continue
 
-        # Local-first write: persist pending row before calling Firefly so no orphan tx exists
-        if ledger is not None:
-            if existing_local is not None:
-                row_idx = existing_local._row_index
-                lr._row_index = row_idx
-            else:
-                row_idx, was_inserted = await asyncio.to_thread(ledger.append, lr)
-                if not was_inserted:
-                    res.skipped += 1
-                    if batch:
-                        await asyncio.to_thread(
-                            ledger.record_import_row, batch.id, i, row, status="skipped"
-                        )
-                    continue
-                lr._row_index = row_idx
-
-        if client is not None and sync is not None:
-            ext_id = f"mp-{lr.operation_id}" if lr.operation_id else lr.idempotency_key
-            try:
-                existing_fid = await client.find_transaction_id_by_external_id(ext_id) if ext_id else None
-                if existing_fid:
-                    if ledger is not None:
-                        await asyncio.to_thread(
-                            ledger.update_row,
-                            lr._row_index,
-                            firefly_id=existing_fid,
-                            sync_status="synced",
-                        )
-                    res.skipped += 1
-                    if ledger and batch:
-                        await asyncio.to_thread(
-                            ledger.record_import_row, batch.id, i, row, status="skipped"
-                        )
-                    continue
-
-                if (
-                    not dedup_by_operation_id_only
-                    and not lr.operation_id
-                    and await client.find_duplicate(lr.date, lr.amount_cents, lr.description)
-                ):
-                    res.skipped += 1
-                    if ledger and batch:
-                        await asyncio.to_thread(
-                            ledger.record_import_row, batch.id, i, row, status="skipped"
-                        )
-                    continue
-
-                fid = await sync.push_to_firefly(lr)
-                if fid == "local_only":
-                    res.local_only += 1
-                    if ledger is not None:
-                        await asyncio.to_thread(
-                            ledger.update_row, lr._row_index, firefly_id="", sync_status="local_only"
-                        )
-                else:
-                    if ledger is not None:
-                        await asyncio.to_thread(
-                            ledger.update_row, lr._row_index, firefly_id=fid, sync_status="synced"
-                        )
-            except FireflyError as exc:
-                res.errors += 1
-                res.error_details.append(f"fila {i} (eid={eid}): {exc}")
-                if ledger is not None:
-                    await asyncio.to_thread(
-                        ledger.update_row, lr._row_index, sync_status="failed"
-                    )
-                if ledger and batch:
-                    await asyncio.to_thread(
-                        ledger.record_import_row, batch.id, i, row, status="error", error=str(exc)
-                    )
-                continue
-
-        res.created += 1
-        if ledger and batch:
-            await asyncio.to_thread(
-                ledger.record_import_row, batch.id, i, row, status="created"
+        row_created = False
+        async with row_lock:
+            existing_local = (
+                await asyncio.to_thread(ledger.find_by_operation_id, lr.operation_id)
+                if (ledger and lr.operation_id)
+                else None
             )
-        if client is not None:
+            if existing_local is not None:
+                already_done = (
+                    client is None
+                    or existing_local.sync_status in {"synced", "local_only"}
+                    or bool(existing_local.firefly_id)
+                )
+                if already_done:
+                    res.skipped += 1
+                    if ledger and batch:
+                        await asyncio.to_thread(
+                            ledger.record_import_row, batch.id, i, row, status="skipped"
+                        )
+                    continue
+
+            # Local-first write: persist pending row before calling Firefly so no orphan tx exists
+            if ledger is not None:
+                if existing_local is not None:
+                    row_idx = existing_local._row_index
+                    lr._row_index = row_idx
+                else:
+                    row_idx, was_inserted = await asyncio.to_thread(ledger.append, lr)
+                    if not was_inserted:
+                        res.skipped += 1
+                        if batch:
+                            await asyncio.to_thread(
+                                ledger.record_import_row, batch.id, i, row, status="skipped"
+                            )
+                        continue
+                    lr._row_index = row_idx
+
+            if client is not None and sync is not None:
+                ext_id = f"mp-{lr.operation_id}" if lr.operation_id else lr.idempotency_key
+                try:
+                    existing_fid = (
+                        await client.find_transaction_id_by_external_id(ext_id) if ext_id else None
+                    )
+                    if existing_fid:
+                        if ledger is not None:
+                            await asyncio.to_thread(
+                                ledger.update_row,
+                                lr._row_index,
+                                firefly_id=existing_fid,
+                                sync_status="synced",
+                            )
+                        res.skipped += 1
+                        if ledger and batch:
+                            await asyncio.to_thread(
+                                ledger.record_import_row, batch.id, i, row, status="skipped"
+                            )
+                        continue
+
+                    if (
+                        not dedup_by_operation_id_only
+                        and not lr.operation_id
+                        and await client.find_duplicate(lr.date, lr.amount_cents, lr.description)
+                    ):
+                        res.skipped += 1
+                        if ledger and batch:
+                            await asyncio.to_thread(
+                                ledger.record_import_row, batch.id, i, row, status="skipped"
+                            )
+                        continue
+
+                    fid = await sync.push_to_firefly(lr)
+                    if fid == "local_only":
+                        res.local_only += 1
+                        if ledger is not None:
+                            await asyncio.to_thread(
+                                ledger.update_row,
+                                lr._row_index,
+                                firefly_id="",
+                                sync_status="local_only",
+                            )
+                    else:
+                        if ledger is not None:
+                            await asyncio.to_thread(
+                                ledger.update_row,
+                                lr._row_index,
+                                firefly_id=fid,
+                                sync_status="synced",
+                            )
+                except FireflyError as exc:
+                    res.errors += 1
+                    res.error_details.append(f"fila {i} (eid={eid}): {exc}")
+                    if ledger is not None:
+                        next_status = "failed" if exc.is_retryable else "permanent_error"
+                        await asyncio.to_thread(
+                            ledger.update_row, lr._row_index, sync_status=next_status
+                        )
+                    if ledger and batch:
+                        await asyncio.to_thread(
+                            ledger.record_import_row,
+                            batch.id,
+                            i,
+                            row,
+                            status="error",
+                            error=str(exc),
+                        )
+                    continue
+
+            res.created += 1
+            row_created = True
+            if ledger and batch:
+                await asyncio.to_thread(
+                    ledger.record_import_row, batch.id, i, row, status="created"
+                )
+        if row_created and client is not None:
             await asyncio.sleep(0.03)
 
     if ledger and batch:
@@ -432,6 +472,7 @@ async def import_csv_file_async(
     asset_accounts: dict[str, int] | None = None,
     currency: str = "ARS",
     ledger: Ledger | None = None,
+    sync_service: SyncService | None = None,
     dry_run: bool = False,
     max_rows: int = 5000,
 ) -> ImportResult:
@@ -445,6 +486,7 @@ async def import_csv_file_async(
         asset_accounts=asset_accounts,
         currency=currency,
         ledger=ledger,
+        sync_service=sync_service,
         default_account=DEFAULT_MP_ACCOUNT,
         source_tag="import_csv",
         dedup_by_operation_id_only=True,
@@ -460,6 +502,7 @@ async def import_mp_json_file_async(
     asset_accounts: dict[str, int] | None = None,
     currency: str = "ARS",
     ledger: Ledger | None = None,
+    sync_service: SyncService | None = None,
     default_account: str = DEFAULT_MP_ACCOUNT,
     dry_run: bool = False,
     max_rows: int = 5000,
@@ -480,6 +523,7 @@ async def import_mp_json_file_async(
         asset_accounts=asset_accounts,
         currency=currency,
         ledger=ledger,
+        sync_service=sync_service,
         default_account=default_account,
         source_tag="import_mp_json",
         dedup_by_operation_id_only=True,

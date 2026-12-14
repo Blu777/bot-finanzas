@@ -9,10 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mp_bot import BOT_VERSION
 from mp_bot.bot.app import build_application, run_bot
-from mp_bot.bot.formatting import format_balances as _format_balances
 from mp_bot.core.logging import configure_logging
 
-__all__ = ["BOT_VERSION", "_format_balances", "build_application", "main"]
+__all__ = ["BOT_VERSION", "build_application", "main"]
 
 
 def main(argv: list[str] | None = None) -> int:

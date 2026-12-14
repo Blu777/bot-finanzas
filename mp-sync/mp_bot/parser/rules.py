@@ -31,16 +31,16 @@ _DATE_WORDS_RE = re.compile(
 )
 _DATE_SLASH_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
 _CONNECTOR_RE = re.compile(
-    r"\s*(?:,|;|\s+y\s+|\s+e\s+|\s+adem[aá]s\s+|\s+tambi[eé]n\s+)\s*",
+    r"(?:\s*(?:,(?!\d)|;)\s*|\s+(?:y|e|adem[aá]s|tambi[eé]n)\s+)",
     re.IGNORECASE,
 )
-_TRANSFER_BETWEEN_RE = re.compile(r"\b(?:de|desde)\s+(.+?)\s+(?:a|hacia)\s+(.+?)\b", re.IGNORECASE)
+_TRANSFER_BETWEEN_RE = re.compile(r"\b(?:de|desde)\s+(.+?)\s+(?:a|hacia)\s+(.+)$", re.IGNORECASE)
 _INCOME_RE = re.compile(
     r"\b(?:me\s+entr(?:o|ó|aron)|cobr[eé]|recib[ií]|me\s+pagaron|sueldo|honorarios|ingreso)\b",
     re.IGNORECASE,
 )
 _EXPENSE_RE = re.compile(
-    r"\b(?:gast[eé]|pagu[eé]|compr[eé]|mand[eé]|transfer[ií]\s+a|alquiler)\b",
+    r"\b(?:gast[eé]|pagu[eé]|compr[eé]|mand[eé]|transfer[ií]\s+a)\b",
     re.IGNORECASE,
 )
 _TRANSFER_RE = re.compile(
@@ -48,7 +48,7 @@ _TRANSFER_RE = re.compile(
     re.IGNORECASE,
 )
 _INSTALLMENTS_NOISE_RE = re.compile(
-    r"\b(?:en\s+)?(\d{1,2})\s*(?:cuotas?|x)\b|\bcuotas?\s+(\d{1,2})\s*/\s*(\d{1,2})\b",
+    r"\b(?:en\s+)?(\d{1,2})\s*cuotas?\b|\ben\s+(\d{1,2})\s*x\b|\bcuotas?\s+(\d{1,2})\s*/\s*(\d{1,2})\b",
     re.IGNORECASE,
 )
 
@@ -63,7 +63,6 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "clase bajo",
             "clases bajo",
             "cuerdas bajo",
-            "bajo",
         ),
         ("Bajo",),
     ),
@@ -74,13 +73,14 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "vianda",
             "almuerzo trabajo",
             "comida trabajo",
+            "facturas trabajo",
+            "cafe trabajo",
+            "merienda trabajo",
+            "desayuno trabajo",
             "almuerzo oficina",
             "comida oficina",
             "almuerzo laburo",
             "comida laburo",
-            "trabajo",
-            "oficina",
-            "laburo",
         ),
         ("Comida Trabajo",),
     ),
@@ -92,7 +92,7 @@ _CATEGORY_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "spotify",
             "disney",
             "hbo",
-            "max",
+            "hbo max",
             "amazon prime",
             "youtube premium",
             "icloud",
@@ -337,27 +337,50 @@ def _strip_accents(value: str) -> str:
     )
 
 
-def _decimal_from_locale(raw: str) -> Decimal | None:
+def _is_valid_thousands_group(parts: list[str]) -> bool:
+    return (
+        len(parts) >= 2
+        and all(p.isdigit() for p in parts)
+        and 1 <= len(parts[0]) <= 3
+        and parts[0] != "0"
+        and all(len(p) == 3 for p in parts[1:])
+    )
+
+
+def _decimal_from_locale(raw: str, *, has_multiplier: bool = False) -> Decimal | None:
     s = raw.strip()
     if not s:
         return None
     if "." in s and "," in s:
         if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
+            int_part, _, frac_part = s.rpartition(",")
+            int_parts = int_part.split(".")
+            if not (_is_valid_thousands_group(int_parts) and frac_part.isdigit()):
+                return None
+            s = f"{''.join(int_parts)}.{frac_part}"
         else:
-            s = s.replace(",", "")
+            int_part, _, frac_part = s.rpartition(".")
+            int_parts = int_part.split(",")
+            if not (_is_valid_thousands_group(int_parts) and frac_part.isdigit()):
+                return None
+            s = f"{''.join(int_parts)}.{frac_part}"
     elif "." in s:
         parts = s.split(".")
-        if len(parts[-1]) == 3 and all(p.isdigit() for p in parts) and parts[0] != "0":
+        if not has_multiplier and _is_valid_thousands_group(parts):
             s = "".join(parts)
+        elif not (len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit()):
+            return None
     elif "," in s:
         parts = s.split(",")
-        if len(parts[-1]) == 3 and all(p.isdigit() for p in parts) and parts[0] != "0":
+        if not has_multiplier and _is_valid_thousands_group(parts):
             s = "".join(parts)
+        elif len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            s = f"{parts[0]}.{parts[1]}"
         else:
-            s = s.replace(",", ".")
+            return None
     try:
-        return Decimal(s)
+        dec = Decimal(s)
+        return dec if dec.is_finite() else None
     except InvalidOperation:
         return None
 
@@ -380,9 +403,9 @@ def _title_description(value: str) -> str:
 def _resolve_relative_date(text: str, today: date) -> tuple[str, list[str], bool]:
     warnings: list[str] = []
     lower = text.lower()
-    if "anteayer" in lower:
+    if re.search(r"\banteayer\b", lower):
         return (today - timedelta(days=2)).isoformat(), warnings, False
-    if "ayer" in lower:
+    if re.search(r"\bayer\b", lower):
         return (today - timedelta(days=1)).isoformat(), warnings, False
     if re.search(r"\bma[nñ]ana\b", lower):
         warnings.append("Fecha futura detectada.")
@@ -493,10 +516,10 @@ def try_rule_parse_one(
     if len(matches) != 1:
         return None
     m = matches[0]
-    value = _decimal_from_locale(m.group("number"))
+    multiplier = (m.group("multiplier") or "").lower()
+    value = _decimal_from_locale(m.group("number"), has_multiplier=bool(multiplier))
     if value is None:
         return None
-    multiplier = (m.group("multiplier") or "").lower()
     value *= _MULTIPLIERS.get(multiplier, Decimal("1"))
     if value <= 0:
         return None
@@ -507,7 +530,8 @@ def try_rule_parse_one(
     if not desc_raw:
         return None
 
-    date_str, warnings, date_needs_confirmation = _resolve_relative_date(segment, today)
+    date_segment = _INSTALLMENTS_NOISE_RE.sub(" ", segment)
+    date_str, warnings, date_needs_confirmation = _resolve_relative_date(date_segment, today)
     sign = m.group("sign") or ""
     desc_norm = _strip_accents(desc_raw.lower())
     segment_norm = _strip_accents(segment.lower())
@@ -518,9 +542,13 @@ def try_rule_parse_one(
     confidence = 0.92
     needs_confirmation = date_needs_confirmation
 
-    if sign == "+" or _INCOME_RE.search(segment_norm):
+    if sign == "+":
         tx_type = "ingreso"
-    if sign == "-" or _EXPENSE_RE.search(segment_norm):
+    elif sign == "-":
+        tx_type = "gasto"
+    elif _INCOME_RE.search(segment_norm):
+        tx_type = "ingreso"
+    elif _EXPENSE_RE.search(segment_norm):
         tx_type = "gasto"
 
     if _TRANSFER_RE.search(segment_norm):

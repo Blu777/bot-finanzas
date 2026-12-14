@@ -26,6 +26,10 @@ class RateLimiter:
         if len(self._last_seen) > self.max_entries:
             cutoff = now - max(60.0, self.min_interval_s * 10)
             self._last_seen = {k: v for k, v in self._last_seen.items() if v >= cutoff}
+            if len(self._last_seen) > self.max_entries:
+                oldest = sorted(self._last_seen.items(), key=lambda kv: kv[1])
+                for k, _ in oldest[: len(self._last_seen) - self.max_entries]:
+                    self._last_seen.pop(k, None)
         key = (chat_id, user_id)
         last = self._last_seen.get(key, 0.0)
         if now - last < self.min_interval_s:
@@ -83,9 +87,10 @@ class PendingStore:
         chat_id: int,
         user_id: int,
         message_id: int | None = None,
+        expected_kind: str | None = None,
         pop: bool = False,
     ) -> tuple[PendingAction | None, str]:
-        """Validate token ownership, message binding, and TTL.
+        """Validate token ownership, kind, message binding, in-flight lock, and TTL.
 
         Returns (action, error_reason). error_reason is '' on success.
         """
@@ -94,10 +99,14 @@ class PendingStore:
         action = self._items.get(token)
         if action is None:
             return None, "Sesion expirada. Manda el movimiento de nuevo."
+        if expected_kind is not None and action.kind != expected_kind:
+            return None, "Accion invalida para esta sesion."
         if action.chat_id != chat_id or action.user_id != user_id:
             return None, "Solo quien creo esta accion puede confirmarla o editarla."
         if message_id is not None and action.message_id != 0 and action.message_id != message_id:
             return None, "Esta botonera ya no corresponde a la sesion activa."
+        if action.in_flight:
+            return None, "Accion ya en curso, espera un instante."
         if pop:
             self._items.pop(token, None)
         return action, ""
@@ -110,9 +119,14 @@ class PendingStore:
     def delete(self, token: str) -> None:
         self._items.pop(token, None)
 
+    def clear_editing_for(self, *, chat_id: int, user_id: int) -> None:
+        for action in self._items.values():
+            if action.chat_id == chat_id and action.user_id == user_id:
+                action.editing_field = ""
+
     def find_editing_amount(self, *, chat_id: int, user_id: int) -> PendingAction | None:
         self._prune()
-        for action in self._items.values():
+        for action in reversed(list(self._items.values())):
             if (
                 action.chat_id == chat_id
                 and action.user_id == user_id
@@ -138,6 +152,8 @@ async def guard_message(
     chat = update.effective_chat
     user = update.effective_user
     if not is_allowed(update, allowed_chats):
+        if chat and not rate_limiter.check(chat.id, user.id if user else 0):
+            return False
         log.warning("Chat no autorizado: %s", chat.id if chat else "?")
         if update.message:
             await update.message.reply_text("Chat no autorizado.")
@@ -161,6 +177,8 @@ async def guard_callback(
     chat = update.effective_chat
     user = update.effective_user
     if not is_allowed(update, allowed_chats):
+        if chat and not rate_limiter.check(chat.id, user.id if user else 0):
+            return False
         log.warning("Callback de chat no autorizado: %s", chat.id if chat else "?")
         await query.answer("Chat no autorizado.", show_alert=True)
         return False

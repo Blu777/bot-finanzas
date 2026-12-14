@@ -82,7 +82,7 @@ def _deduplicate_and_backfill_fingerprints(conn: sqlite3.Connection) -> None:
 
 def _backfill_idempotency_keys(conn: sqlite3.Connection) -> None:
     rows = conn.execute(
-        "SELECT id, date, amount_cents, description, operation_id "
+        "SELECT id, date, amount_cents, description, currency, operation_id "
         "FROM ledger_entries WHERE idempotency_key IS NULL OR idempotency_key = ''"
     ).fetchall()
     for row in rows:
@@ -94,6 +94,7 @@ def _backfill_idempotency_keys(conn: sqlite3.Connection) -> None:
                 row["date"] or "",
                 int(row["amount_cents"] or 0),
                 row["description"] or "",
+                currency=row["currency"] or "ARS",
             )
         )
         conn.execute(
@@ -102,6 +103,28 @@ def _backfill_idempotency_keys(conn: sqlite3.Connection) -> None:
         )
     if rows:
         log.info("Backfilled idempotency keys for %d rows", len(rows))
+
+
+def _deduplicate_operation_ids(conn: sqlite3.Connection) -> None:
+    """Ensure duplicate legacy operation_ids do not crash unique index creation in v8."""
+    rows = conn.execute(
+        "SELECT id, operation_id FROM ledger_entries "
+        "WHERE operation_id IS NOT NULL AND operation_id != '' ORDER BY id"
+    ).fetchall()
+    seen: set[str] = set()
+    cleared = 0
+    for row in rows:
+        op_id = str(row["operation_id"]).strip()
+        if op_id in seen:
+            conn.execute(
+                "UPDATE ledger_entries SET operation_id = NULL WHERE id = ?",
+                (row["id"],),
+            )
+            cleared += 1
+        else:
+            seen.add(op_id)
+    if cleared:
+        log.warning("Cleared %d duplicate legacy operation_id values before v8 index", cleared)
 
 
 _SQL_MIGRATIONS: list[tuple[int, str, str]] = [
@@ -145,6 +168,25 @@ _SQL_MIGRATIONS: list[tuple[int, str, str]] = [
         9,
         "date+currency index for period summaries and cents columns on audit tables",
         "CREATE INDEX IF NOT EXISTS idx_ledger_date_currency ON ledger_entries(date, currency)",
+    ),
+    (
+        10,
+        "backfill sync_status='synced' for legacy rows that already have a firefly_id",
+        "UPDATE ledger_entries SET sync_status = 'synced' "
+        "WHERE firefly_id IS NOT NULL AND firefly_id != '' "
+        "AND (sync_status IS NULL OR sync_status IN ('pending', 'failed'))",
+    ),
+    (
+        11,
+        "index on (amount_cents, date) for fast find_match queries",
+        "CREATE INDEX IF NOT EXISTS idx_ledger_amount_cents_date "
+        "ON ledger_entries(amount_cents, date)",
+    ),
+    (
+        12,
+        "index on installment_group for atomic installment group lookups and undo",
+        "CREATE INDEX IF NOT EXISTS idx_ledger_installment_group "
+        "ON ledger_entries(installment_group) WHERE installment_group != ''",
     ),
 ]
 
@@ -190,6 +232,9 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "ledger_entries", "etiqueta_normalizada", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "ledger_entries", "es_gasto_operativo", "INTEGER NOT NULL DEFAULT 1")
     _ensure_column(conn, "ledger_entries", "saldo_posterior_cents", "INTEGER")
+    _ensure_column(conn, "ledger_entries", "installment_group", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "ledger_entries", "installment_current", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "ledger_entries", "installment_total", "INTEGER NOT NULL DEFAULT 0")
 
     conn.execute(
         """
@@ -263,10 +308,19 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
         """
     )
 
-    # Backfill data BEFORE creating unique indexes to guarantee migration never fails on legacy duplicates
-    _backfill_amount_cents(conn)
-    _deduplicate_and_backfill_fingerprints(conn)
-    _backfill_idempotency_keys(conn)
+    applied = {
+        int(row[0]) for row in conn.execute("SELECT version FROM schema_version").fetchall()
+    }
+
+    # Gate Python backfills by schema_version so restarts skip full-table scans
+    if 3 not in applied:
+        _backfill_amount_cents(conn)
+    if 4 not in applied:
+        _deduplicate_and_backfill_fingerprints(conn)
+    if 5 not in applied:
+        _backfill_idempotency_keys(conn)
+    if 8 not in applied:
+        _deduplicate_operation_ids(conn)
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ledger_amount_date ON ledger_entries(amount, date)"
@@ -280,9 +334,6 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
         "ON ledger_entries(idempotency_key) WHERE idempotency_key IS NOT NULL"
     )
 
-    applied = {
-        int(row[0]) for row in conn.execute("SELECT version FROM schema_version").fetchall()
-    }
     if 1 not in applied:
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version, description) VALUES (1, 'initial schema')"
@@ -292,6 +343,6 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
             log.info("Aplicando migracion DB v%d: %s", version, description)
             conn.execute(sql)
             conn.execute(
-                "INSERT INTO schema_version (version, description) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO schema_version (version, description) VALUES (?, ?)",
                 (version, description),
             )

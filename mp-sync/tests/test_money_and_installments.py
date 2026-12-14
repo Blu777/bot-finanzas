@@ -33,10 +33,24 @@ from mp_bot.domain.money import (
         ("150\n200", None),
         ("++150", None),
         ("", None),
+        ("1500.500", 150050),
+        ("1.2.300", None),
+        ("1,2,300", None),
+        ("1e999999", None),
+        ("1e5", None),
     ],
 )
 def test_parse_amount_to_cents(raw: str, expected: int | None) -> None:
     assert parse_amount_to_cents(raw) == expected
+
+
+def test_amount_to_cents_rejects_non_finite() -> None:
+    with pytest.raises(ValueError):
+        amount_to_cents(float("nan"))
+    with pytest.raises(ValueError):
+        amount_to_cents(float("inf"))
+    with pytest.raises(ValueError):
+        amount_to_cents("1e999999")
 
 
 def test_amount_to_cents_locale_thousands_regression() -> None:
@@ -89,14 +103,19 @@ def test_fingerprint_does_not_collide_on_prepositions() -> None:
     assert fp_same1 == fp_same2
 
     key1 = generate_idempotency_key("2026-11-20", -10000, "Cafe")
-    key2 = generate_idempotency_key("2026-11-20", -10000, "Cafe")
+    key2 = generate_idempotency_key("2026-11-20", -10000, "Cafe", currency="ARS")
+    key_usd = generate_idempotency_key("2026-11-20", -10000, "Cafe", currency="USD")
     assert key1 == key2 and len(key1) == 32
+    assert key1 != key_usd
 
 
 def test_installments_detection_and_exact_cent_split() -> None:
     assert detect_installments("heladera 300k en 6 cuotas") == (0, 6)
+    assert detect_installments("heladera 300k en 6x") == (0, 6)
     assert detect_installments("cuota 2/6 seguro 15000") == (2, 6)
     assert detect_installments("cafe 3500") is None
+    assert detect_installments("2x empanadas 5000") is None
+    assert detect_installments("3x birras 9000") is None
 
     # 10000 cents ($100.00) / 3 = 3334 + 3333 + 3333 = 10000 exact!
     exp = ParsedExpense(
@@ -115,3 +134,6 @@ def test_installments_detection_and_exact_cent_split() -> None:
     assert [p.date for p in parts] == ["2026-01-31", "2026-02-28", "2026-03-31"]
     assert parts[0].description == "Heladera (Cuota 1/3)"
     assert parts[2].description == "Heladera (Cuota 3/3)"
+
+    with pytest.raises(ValueError):
+        expand_installments(exp, 3, start_installment=0)

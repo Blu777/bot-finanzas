@@ -92,3 +92,78 @@ def test_summary_by_period_separates_operative_and_currency(tmp_path: Path) -> N
     assert summary["ARS"]["non_operative_cents"] == 5000000
     assert summary["ARS"]["by_category"] == {"Supermercado": 2000000, "Transporte": 500000}
     assert summary["USD"]["expenses_cents"] == 5000
+
+
+def test_migration_v10_backfills_synced_status_for_legacy_firefly_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v6.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE ledger_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            description TEXT NOT NULL,
+            amount REAL NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
+            account TEXT NOT NULL DEFAULT '',
+            currency TEXT NOT NULL DEFAULT 'ARS',
+            tx_type TEXT NOT NULL DEFAULT 'gasto',
+            source TEXT NOT NULL DEFAULT 'bot',
+            firefly_id TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO ledger_entries (date, description, amount, firefly_id) "
+        "VALUES ('2026-11-01', 'Ya sincronizado', -50.0, '12345')"
+    )
+    conn.execute(
+        "INSERT INTO ledger_entries (date, description, amount, firefly_id) "
+        "VALUES ('2026-11-02', 'Pendiente real', -25.0, '')"
+    )
+    conn.commit()
+    conn.close()
+
+    ledger = Ledger(db_path)
+    rows = ledger.read_all()
+    assert rows[0].firefly_id == "12345" and rows[0].sync_status == "synced"
+    assert rows[1].firefly_id == "" and rows[1].sync_status == "pending"
+    assert ledger.stats()["unsynced"] == 1
+    assert [r.description for r in ledger.get_unsynced()] == ["Pendiente real"]
+
+
+def test_migration_v8_dedups_operation_id_and_v11_v12_indexes(tmp_path: Path) -> None:
+    db_path = tmp_path / "dup_op.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE ledger_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            description TEXT NOT NULL,
+            amount REAL NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
+            account TEXT NOT NULL DEFAULT '',
+            currency TEXT NOT NULL DEFAULT 'ARS',
+            tx_type TEXT NOT NULL DEFAULT 'gasto',
+            source TEXT NOT NULL DEFAULT 'bot',
+            firefly_id TEXT NOT NULL DEFAULT '',
+            operation_id TEXT
+        )
+        """
+    )
+    conn.execute("INSERT INTO ledger_entries (date, description, amount, operation_id) VALUES ('2026-11-01', 'A', -10.0, 'dup-1')")
+    conn.execute("INSERT INTO ledger_entries (date, description, amount, operation_id) VALUES ('2026-11-01', 'B', -20.0, 'dup-1')")
+    conn.commit()
+    conn.close()
+
+    ledger = Ledger(db_path)
+    rows = ledger.read_all()
+    assert len(rows) == 2
+    assert rows[0].operation_id == "dup-1"
+    assert rows[1].operation_id == ""
+
+    with sqlite3.connect(db_path) as check:
+        indexes = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+    assert "idx_ledger_amount_cents_date" in indexes
+    assert "idx_ledger_installment_group" in indexes
