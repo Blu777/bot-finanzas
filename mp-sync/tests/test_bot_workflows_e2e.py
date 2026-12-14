@@ -208,7 +208,7 @@ async def test_basic_commands_and_authorization(tmp_path: Path) -> None:
     assert "/resumen" in u.message.reply_text.call_args.args[0]
 
     await cmd_version(u, ctx)
-    assert "v2.0.0" in u.message.reply_text.call_args.args[0]
+    assert "v2.0.1" in u.message.reply_text.call_args.args[0]
 
     await cmd_estado(u, ctx)
     assert "Firefly: OK" in u.message.reply_text.call_args.args[0]

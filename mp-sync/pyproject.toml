@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mp-bot"
-version = "2.0.0"
+version = "2.0.1"
 description = "Telegram finance bot for Firefly III, SQLite ledger, Mercado Pago ingestion, and Gemini multimodal parsing."
 requires-python = ">=3.12"
 dependencies = [
