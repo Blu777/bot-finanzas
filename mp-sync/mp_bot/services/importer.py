@@ -232,7 +232,10 @@ def load_mp_json_rows(
             {
                 "Date": _normalize_date(str(item.get("fecha") or item.get("date") or "")),
                 "Description": str(
-                    item.get("descripcion_original") or item.get("description") or ""
+                    item.get("descripcion_original")
+                    or item.get("description")
+                    or item.get("descripcion")
+                    or ""
                 ).strip()
                 or "Mercado Pago",
                 "Amount": f"{cents_to_decimal(cents):.2f}",

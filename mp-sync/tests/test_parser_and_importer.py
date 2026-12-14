@@ -10,8 +10,10 @@ from mp_bot.domain.models import ParsedExpense
 from mp_bot.parser.mp_classifier import classify_mp_movement, load_custom_rules
 from mp_bot.parser.pipeline import parse_expenses_async
 from mp_bot.services.importer import (
+    _normalize_date,
     import_csv_file_async,
     import_mp_json_file_async,
+    load_mp_json_rows,
     sanitize_csv_cell,
 )
 from mp_bot.storage.ledger import Ledger
@@ -194,3 +196,59 @@ async def test_importer_csv_thousands_and_max_rows_and_json_dedup(tmp_path: Path
     r1 = await import_mp_json_file_async(json_path, client=None, ledger=ledger)
     r2 = await import_mp_json_file_async(json_path, client=None, ledger=ledger)
     assert r1.created == 1 and r2.created == 0 and r2.skipped == 1
+
+
+def test_normalize_date_and_json_description_fallbacks(tmp_path: Path) -> None:
+    assert _normalize_date("2026-12-11T15:53:00-03:00") == "2026-12-11T15:53:00-03:00"
+    assert _normalize_date("2026-12-11 15:53") == "2026-12-11 15:53"
+    assert _normalize_date("11/12/2026") == "2026-12-11"
+    assert _normalize_date("11-12-2026") == "2026-12-11"
+
+    json_path = tmp_path / "mp_timestamps.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "meta": {"moneda": "ARS"},
+                "movimientos": [
+                    {
+                        "fecha": "2026-12-11T15:53:00-03:00",
+                        "operation_id": "op-1",
+                        "descripcion_original": "Cafe Martinez",
+                        "monto": -4500,
+                    },
+                    {
+                        "fecha": "2026-12-11 18:20",
+                        "operation_id": "op-2",
+                        "description": "Farmacity",
+                        "monto": -8200,
+                    },
+                    {
+                        "fecha": "2026-12-11",
+                        "operation_id": "op-3",
+                        "descripcion": "Kiosco",
+                        "monto": -1500,
+                    },
+                    {
+                        "fecha": "2026-12-11",
+                        "operation_id": "op-4",
+                        "monto": -1000,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows, fmt, _ = load_mp_json_rows(json_path)
+    assert fmt == "mercadopago_json"
+    assert [r["Date"] for r in rows] == [
+        "2026-12-11T15:53:00-03:00",
+        "2026-12-11 18:20",
+        "2026-12-11",
+        "2026-12-11",
+    ]
+    assert [r["Description"] for r in rows] == [
+        "Cafe Martinez",
+        "Farmacity",
+        "Kiosco",
+        "Mercado Pago",
+    ]

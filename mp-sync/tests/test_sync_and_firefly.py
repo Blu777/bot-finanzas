@@ -9,7 +9,7 @@ import httpx
 import pytest
 from mp_bot.clients.firefly import AsyncFireflyClient, FireflyError
 from mp_bot.domain.models import LedgerRow, ParsedExpense
-from mp_bot.services.sync import SyncService
+from mp_bot.services.sync import SyncService, _firefly_transaction_date
 from mp_bot.storage.ledger import Ledger
 
 
@@ -160,3 +160,19 @@ async def test_sync_service_local_only_and_firefly_first_undo(tmp_path: Path) ->
     assert removed_ok is not None
     assert ff.deleted_ids == [101]
     assert ledger.get_by_id(res_exp.row._row_index) is None
+
+
+def test_firefly_transaction_date_preserves_timestamp_and_handles_date_only() -> None:
+    assert _firefly_transaction_date("2026-12-11T15:53:00-03:00") == "2026-12-11T15:53:00-03:00"
+
+    naive_dt = _firefly_transaction_date("2026-12-11 15:53")
+    assert naive_dt.startswith("2026-12-11T15:53:00")
+    assert len(naive_dt) > len("2026-12-11T15:53:00")  # includes timezone offset
+
+    date_only = _firefly_transaction_date("2026-12-11")
+    assert date_only.startswith("2026-12-11T00:00:00")
+
+    bad_time = _firefly_transaction_date("2026-12-11 not-a-time")
+    assert bad_time.startswith("2026-12-11T00:00:00")
+
+    assert _firefly_transaction_date("not-a-date") == "not-a-date"

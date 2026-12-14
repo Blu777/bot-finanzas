@@ -16,8 +16,17 @@ log = logging.getLogger(__name__)
 
 
 def _firefly_transaction_date(row_date: str) -> str:
+    raw = (row_date or "").strip()
+    if len(raw) > 10:
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            pass
     try:
-        parsed = datetime.strptime(row_date[:10], "%Y-%m-%d").date()
+        parsed = datetime.strptime(raw[:10], "%Y-%m-%d").date()
     except ValueError:
         return row_date
     now = datetime.now().astimezone()
