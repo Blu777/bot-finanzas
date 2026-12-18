@@ -378,3 +378,212 @@ def test_load_csv_rows_cp1252_fallback(tmp_path: Path) -> None:
     assert fmt == "canonical"
     assert len(rows) == 1
     assert rows[0]["Description"] == "Café Crème"
+
+
+@pytest.mark.asyncio
+async def test_json_import_deduplicates_against_firefly_history(tmp_path: Path) -> None:
+    import httpx
+    from mp_bot.clients.firefly import AsyncFireflyClient
+
+    existing_firefly = [
+        # 1) Previous JSON import with a DIFFERENT operation_id / external_id
+        {
+            "id": "626",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "withdrawal",
+                        "date": "2026-12-12T13:01:00-03:00",
+                        "amount": "35000.00",
+                        "source_id": "1",
+                        "destination_id": "99",
+                        "description": "Gonzalez Gustavo Federico (Repuestos Auriculares)",
+                        "external_id": "mp-mp-dic26-final-05",
+                    }
+                ]
+            },
+        },
+        # 2) Manual Telegram entry same day, completely different description
+        {
+            "id": "636",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "withdrawal",
+                        "date": "2026-12-14T18:11:04-03:00",
+                        "amount": "8600.00",
+                        "source_id": "1",
+                        "destination_id": "100",
+                        "description": "Fiambreria",
+                        "external_id": "3bee8e118bafc68bbd838a5596bff4cf",
+                    }
+                ]
+            },
+        },
+        # 3) Cross-midnight manual deposit within 12h (23:40 vs next day 08:31)
+        {
+            "id": "635",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "deposit",
+                        "date": "2026-12-14T08:31:48-03:00",
+                        "amount": "22000.00",
+                        "source_id": "101",
+                        "destination_id": "1",
+                        "description": "Prestamo Ainu",
+                        "external_id": "a4eccaed0ebc372018a7d80ea448426f",
+                    }
+                ]
+            },
+        },
+        # 4) Unrelated tx > 12h apart on adjacent day (must NOT block Open Shuk)
+        {
+            "id": "654",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "withdrawal",
+                        "date": "2026-12-15T14:15:00-03:00",
+                        "amount": "3000.00",
+                        "source_id": "1",
+                        "destination_id": "102",
+                        "description": "Luiza Cezar",
+                        "external_id": "mp-mp-20261215-1415-01",
+                    }
+                ]
+            },
+        },
+        # 5) One existing SUBE charge on 2026-12-16 (JSON has TWO real charges)
+        {
+            "id": "700",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "withdrawal",
+                        "date": "2026-12-16T10:00:00-03:00",
+                        "amount": "5000.00",
+                        "source_id": "1",
+                        "destination_id": "103",
+                        "description": "Carga Sube",
+                        "external_id": "manual-sube-1",
+                    }
+                ]
+            },
+        },
+        # 6) Same amount on same day in Efectivo (account 5, NOT Mercado Pago account 1)
+        {
+            "id": "701",
+            "attributes": {
+                "transactions": [
+                    {
+                        "type": "withdrawal",
+                        "date": "2026-12-16T12:00:00-03:00",
+                        "amount": "2500.00",
+                        "source_id": "5",
+                        "destination_id": "104",
+                        "description": "Kiosco Efectivo",
+                        "external_id": "manual-cash-1",
+                    }
+                ]
+            },
+        },
+    ]
+
+    created_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/transactions":
+            return httpx.Response(200, json={"data": existing_firefly})
+        if request.method == "GET" and request.url.path == "/api/v1/search/transactions":
+            return httpx.Response(200, json={"data": []})
+        if request.method == "POST" and request.url.path == "/api/v1/transactions":
+            body = json.loads(request.content.decode("utf-8"))
+            created_payloads.append(body)
+            return httpx.Response(200, json={"data": {"id": str(800 + len(created_payloads))}})
+        return httpx.Response(404)
+
+    json_path = tmp_path / "mp_dic.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "meta": {"moneda": "ARS"},
+                "movimientos": [
+                    # Dup 1: different operation_id, same day/time/amount
+                    {
+                        "fecha": "2026-12-12T13:01:00-03:00",
+                        "operation_id": "mp-20261212-1301-01",
+                        "descripcion_original": "Gonzalez Gustavo Federico",
+                        "monto": -35000.0,
+                    },
+                    # Dup 2: manual entry same day, different description
+                    {
+                        "fecha": "2026-12-14T18:10:00-03:00",
+                        "operation_id": "mp-20261214-1810-01",
+                        "descripcion_original": "Matias Hernan Fregonese",
+                        "monto": -8600.0,
+                    },
+                    # Dup 3: cross-midnight manual deposit within 12h
+                    {
+                        "fecha": "2026-12-13T23:40:00-03:00",
+                        "operation_id": "mp-20261213-2340-01",
+                        "descripcion_original": "Ainara Martina Fernandez Miserizky",
+                        "monto": 22000.0,
+                    },
+                    # New 1: adjacent day > 12h apart with different desc -> MUST be created
+                    {
+                        "fecha": "2026-12-16T18:26:00-03:00",
+                        "operation_id": "mp-20261216-1826-01",
+                        "descripcion_original": "Open Shuk",
+                        "monto": -3000.0,
+                    },
+                    # Dup 4 + New 2: TWO SUBE charges on same day, Firefly has 1 -> 1 skipped, 1 created
+                    {
+                        "fecha": "2026-12-16T10:01:00-03:00",
+                        "operation_id": "mp-20261216-1001-01",
+                        "descripcion_original": "Recarga SUBE",
+                        "monto": -5000.0,
+                    },
+                    {
+                        "fecha": "2026-12-16T10:05:00-03:00",
+                        "operation_id": "mp-20261216-1005-01",
+                        "descripcion_original": "Recarga SUBE",
+                        "monto": -5000.0,
+                    },
+                    # New 3: same amount on same day, but existing tx is in Efectivo (acct 5) -> MUST be created
+                    {
+                        "fecha": "2026-12-16T19:13:00-03:00",
+                        "operation_id": "mp-20261216-1913-01",
+                        "descripcion_original": "Yufang Chen",
+                        "monto": -2500.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    client = AsyncFireflyClient(
+        "http://firefly.test",
+        "token",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        res = await import_mp_json_file_async(
+            json_path,
+            client=client,
+            asset_id=1,
+            asset_accounts={"MP": 1, "Efectivo": 5},
+            ledger=ledger,
+        )
+    finally:
+        await client.aclose()
+
+    assert res.total == 7
+    assert res.skipped == 4
+    assert res.created == 3
+    assert res.errors == 0
+    assert len(res.skipped_details) == 4
+    created_descs = [p["transactions"][0]["description"] for p in created_payloads]  # type: ignore[index]
+    assert created_descs == ["Open Shuk", "Recarga SUBE", "Yufang Chen"]

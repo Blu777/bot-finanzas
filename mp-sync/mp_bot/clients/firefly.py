@@ -253,17 +253,28 @@ class AsyncFireflyClient:
     async def transaction_exists(self, external_id: str) -> bool:
         return (await self.find_transaction_id_by_external_id(external_id)) is not None
 
+    async def list_transactions(
+        self,
+        start: str,
+        end: str,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List Firefly transactions in [start, end] (YYYY-MM-DD) across all pages."""
+        return await self._paginate(
+            "/api/v1/transactions",
+            params={"start": start, "end": end, "limit": limit},
+        )
+
     async def find_duplicate(self, date: str, amount_cents: int, description: str) -> bool:
-        """Check ±2 day window for matching amount AND compatible description/keywords."""
+        """Check ±2 day window for matching amount, direction, AND compatible description/keywords."""
         date_obj = datetime.strptime(date[:10], "%Y-%m-%d")
         start = (date_obj - timedelta(days=2)).date().isoformat()
         end = (date_obj + timedelta(days=2)).date().isoformat()
 
-        items = await self._paginate(
-            "/api/v1/transactions",
-            params={"start": start, "end": end, "limit": 100},
-        )
+        items = await self.list_transactions(start, end)
         amount_cents_abs = abs(amount_cents)
+        expected_type = "withdrawal" if amount_cents < 0 else "deposit"
         desc_lower = description.lower().strip()
         ignore = {
             "pago",
@@ -293,8 +304,8 @@ class AsyncFireflyClient:
         candidates: list[str] = []
         for tx in items:
             for journal in tx.get("attributes", {}).get("transactions", []):
-                ext_id = str(journal.get("external_id") or "").strip()
-                if ext_id.startswith("mp-"):
+                j_type = str(journal.get("type") or "").strip().lower()
+                if j_type in {"withdrawal", "deposit"} and j_type != expected_type:
                     continue
                 try:
                     j_cents = decimal_to_cents(abs(Decimal(str(journal.get("amount", "0")))))

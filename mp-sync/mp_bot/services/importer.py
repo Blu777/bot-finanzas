@@ -6,13 +6,16 @@ import csv
 import io
 import json
 import logging
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from mp_bot.clients.firefly import AsyncFireflyClient, FireflyError
+from mp_bot.core.config import resolve_asset_account_id
 from mp_bot.domain.models import ImportResult, LedgerRow
-from mp_bot.domain.money import amount_to_cents, cents_to_decimal
+from mp_bot.domain.money import amount_to_cents, cents_to_decimal, decimal_to_cents
 from mp_bot.parser.mp_classifier import (
     MPClassification,
     classify_mp_movement,
@@ -32,6 +35,212 @@ MP_STATEMENT_COLS = {
 }
 DEFAULT_MP_ACCOUNT = "Mercado Pago ARS"
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CROSS_MIDNIGHT_MAX_SECONDS = 12 * 3600
+_DESC_STOPWORDS = frozenset(
+    {
+        "pago",
+        "con",
+        "qr",
+        "transferencia",
+        "enviada",
+        "recibida",
+        "de",
+        "a",
+        "por",
+        "el",
+        "la",
+        "los",
+        "las",
+        "un",
+        "una",
+        "al",
+        "del",
+        "en",
+        "y",
+        "o",
+        "para",
+    }
+)
+
+
+@dataclass
+class _ExistingFireflyTx:
+    group_id: str
+    date_day: date
+    dt: datetime | None
+    has_time: bool
+    amount_cents: int
+    tx_type: str
+    account_id: int | None
+    description: str
+    external_id: str
+    consumed: bool = False
+
+
+def _parse_date_and_time(raw: str) -> tuple[date | None, datetime | None, bool]:
+    text = (raw or "").strip()
+    if len(text) < 10:
+        return None, None, False
+    try:
+        day = datetime.strptime(text[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None, None, False
+    if len(text) <= 10:
+        return day, None, False
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return day, None, False
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    has_time = not (dt.hour == 0 and dt.minute == 0 and dt.second == 0)
+    return day, dt, has_time
+
+
+def _descriptions_compatible(desc_a: str, desc_b: str) -> bool:
+    a = desc_a.lower().strip()
+    b = desc_b.lower().strip()
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    words_a = {w for w in a.split() if len(w) > 3 and w not in _DESC_STOPWORDS}
+    words_b = {w for w in b.split() if len(w) > 3 and w not in _DESC_STOPWORDS}
+    return bool(words_a and (words_a & words_b))
+
+
+def _expected_firefly_type(lr: LedgerRow) -> str:
+    if lr.tx_type == "transferencia":
+        return "transfer"
+    return "withdrawal" if lr.amount_cents < 0 else "deposit"
+
+
+async def _load_existing_firefly_txs(
+    client: AsyncFireflyClient,
+    rows: list[dict[str, Any]],
+) -> list[_ExistingFireflyTx] | None:
+    """Prefetch existing Firefly transactions covering the batch date range (±1 day)."""
+    list_fn = getattr(client, "list_transactions", None)
+    if list_fn is None or not callable(list_fn):
+        return None
+
+    days: list[date] = []
+    for row in rows:
+        day, _, _ = _parse_date_and_time(_normalize_date(str(row.get("Date") or "")))
+        if day is not None:
+            days.append(day)
+    if not days:
+        return []
+
+    start = (min(days) - timedelta(days=1)).isoformat()
+    end = (max(days) + timedelta(days=1)).isoformat()
+    try:
+        raw_items = await list_fn(start, end)
+    except FireflyError as exc:
+        log.warning("No se pudo precargar historial de Firefly (%s..%s): %s", start, end, exc)
+        return None
+
+    out: list[_ExistingFireflyTx] = []
+    for item in raw_items:
+        group_id = str(item.get("id") or "").strip()
+        for journal in item.get("attributes", {}).get("transactions", []):
+            j_day, j_dt, j_has_time = _parse_date_and_time(str(journal.get("date") or ""))
+            if j_day is None:
+                continue
+            try:
+                j_cents = decimal_to_cents(abs(Decimal(str(journal.get("amount", "0")))))
+            except (ValueError, TypeError, InvalidOperation):
+                continue
+            j_type = str(journal.get("type") or "").strip().lower()
+            raw_acct = (
+                journal.get("destination_id")
+                if j_type == "deposit"
+                else journal.get("source_id")
+            )
+            acct_id: int | None = None
+            if raw_acct is not None and str(raw_acct).strip().isdigit():
+                acct_id = int(str(raw_acct).strip())
+            out.append(
+                _ExistingFireflyTx(
+                    group_id=group_id,
+                    date_day=j_day,
+                    dt=j_dt,
+                    has_time=j_has_time,
+                    amount_cents=j_cents,
+                    tx_type=j_type,
+                    account_id=acct_id,
+                    description=str(journal.get("description") or "").strip(),
+                    external_id=str(journal.get("external_id") or "").strip(),
+                )
+            )
+    return out
+
+
+def _match_existing_firefly_tx(
+    lr: LedgerRow,
+    ext_id: str,
+    expected_account_id: int | None,
+    existing_txs: list[_ExistingFireflyTx],
+) -> tuple[_ExistingFireflyTx | None, str]:
+    """Match an incoming row against unconsumed Firefly transactions (count-aware)."""
+    if ext_id:
+        for cand in existing_txs:
+            if not cand.consumed and cand.external_id == ext_id:
+                cand.consumed = True
+                return cand, "external_id"
+
+    lr_day, lr_dt, lr_has_time = _parse_date_and_time(lr.date)
+    if lr_day is None:
+        return None, ""
+
+    amount_abs = abs(lr.amount_cents)
+    expected_type = _expected_firefly_type(lr)
+
+    same_day_matches: list[tuple[bool, float, _ExistingFireflyTx]] = []
+    adjacent_day_matches: list[tuple[bool, float, _ExistingFireflyTx]] = []
+
+    for cand in existing_txs:
+        if cand.consumed:
+            continue
+        if cand.amount_cents != amount_abs:
+            continue
+        if cand.tx_type and cand.tx_type != expected_type:
+            continue
+        if (
+            cand.account_id is not None
+            and expected_account_id is not None
+            and cand.account_id != expected_account_id
+        ):
+            continue
+
+        day_diff = abs((cand.date_day - lr_day).days)
+        desc_match = _descriptions_compatible(lr.description, cand.description)
+        time_diff = (
+            abs((lr_dt - cand.dt).total_seconds())
+            if (lr_has_time and cand.has_time and lr_dt is not None and cand.dt is not None)
+            else float("inf")
+        )
+
+        if day_diff == 0:
+            same_day_matches.append((not desc_match, time_diff, cand))
+        elif day_diff == 1 and (
+            time_diff <= _CROSS_MIDNIGHT_MAX_SECONDS or desc_match
+        ):
+            adjacent_day_matches.append((not desc_match, time_diff, cand))
+
+    if same_day_matches:
+        same_day_matches.sort(key=lambda t: (t[0], t[1]))
+        best = same_day_matches[0][2]
+        best.consumed = True
+        return best, "misma fecha y monto"
+
+    if adjacent_day_matches:
+        adjacent_day_matches.sort(key=lambda t: (t[0], t[1]))
+        best = adjacent_day_matches[0][2]
+        best.consumed = True
+        return best, "fecha cercana (±12h) y mismo monto"
+
+    return None, ""
 
 
 def sanitize_csv_cell(value: str) -> str:
@@ -299,6 +508,11 @@ async def _ingest_rows_async(
         else None
     )
     row_lock = sync.lock if sync is not None else asyncio.Lock()
+    existing_ff_txs: list[_ExistingFireflyTx] | None = (
+        await _load_existing_firefly_txs(client, rows)
+        if (client is not None and not dry_run and not dedup_by_operation_id_only)
+        else None
+    )
 
     for i, row in enumerate(rows, 1):
         eid = str(row.get("Operation_ID") or row.get("External_ID") or "").strip()
@@ -350,6 +564,16 @@ async def _ingest_rows_async(
                     or bool(existing_local.firefly_id)
                 )
                 if already_done:
+                    if existing_ff_txs is not None:
+                        ext_local = f"mp-{lr.operation_id}" if lr.operation_id else ""
+                        for cand in existing_ff_txs:
+                            if cand.consumed:
+                                continue
+                            if (existing_local.firefly_id and cand.group_id == existing_local.firefly_id) or (
+                                ext_local and cand.external_id == ext_local
+                            ):
+                                cand.consumed = True
+                                break
                     res.skipped += 1
                     if ledger and batch:
                         await asyncio.to_thread(
@@ -376,6 +600,41 @@ async def _ingest_rows_async(
             if client is not None and sync is not None:
                 ext_id = f"mp-{lr.operation_id}" if lr.operation_id else lr.idempotency_key
                 try:
+                    matched_tx: _ExistingFireflyTx | None = None
+                    match_reason = ""
+                    if existing_ff_txs is not None:
+                        expected_acct_id = resolve_asset_account_id(
+                            lr.account,
+                            sync.asset_accounts,
+                            default_asset_id=sync.asset_id,
+                        )
+                        matched_tx, match_reason = _match_existing_firefly_tx(
+                            lr,
+                            ext_id,
+                            expected_acct_id,
+                            existing_ff_txs,
+                        )
+
+                    if matched_tx is not None:
+                        if ledger is not None:
+                            await asyncio.to_thread(
+                                ledger.update_row,
+                                lr._row_index,
+                                firefly_id=matched_tx.group_id,
+                                sync_status="synced",
+                            )
+                        res.skipped += 1
+                        if match_reason != "external_id":
+                            res.skipped_details.append(
+                                f"{lr.date[:10]} {lr.amount_display} '{lr.description}' "
+                                f"≈ #{matched_tx.group_id} '{matched_tx.description}' ({match_reason})"
+                            )
+                        if ledger and batch:
+                            await asyncio.to_thread(
+                                ledger.record_import_row, batch.id, i, row, status="skipped"
+                            )
+                        continue
+
                     existing_fid = (
                         await client.find_transaction_id_by_external_id(ext_id) if ext_id else None
                     )
@@ -394,10 +653,12 @@ async def _ingest_rows_async(
                             )
                         continue
 
+                    find_dup_fn = getattr(client, "find_duplicate", None)
                     if (
-                        not dedup_by_operation_id_only
-                        and not lr.operation_id
-                        and await client.find_duplicate(lr.date, lr.amount_cents, lr.description)
+                        existing_ff_txs is None
+                        and not dedup_by_operation_id_only
+                        and callable(find_dup_fn)
+                        and await find_dup_fn(lr.date, lr.amount_cents, lr.description)
                     ):
                         res.skipped += 1
                         if ledger and batch:
@@ -489,7 +750,7 @@ async def import_csv_file_async(
         sync_service=sync_service,
         default_account=DEFAULT_MP_ACCOUNT,
         source_tag="import_csv",
-        dedup_by_operation_id_only=True,
+        dedup_by_operation_id_only=False,
         dry_run=dry_run,
     )
 
@@ -526,6 +787,6 @@ async def import_mp_json_file_async(
         sync_service=sync_service,
         default_account=default_account,
         source_tag="import_mp_json",
-        dedup_by_operation_id_only=True,
+        dedup_by_operation_id_only=False,
         dry_run=dry_run,
     )

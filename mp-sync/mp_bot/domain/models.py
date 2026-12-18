@@ -92,6 +92,7 @@ class ImportResult:
     errors: int = 0
     local_only: int = 0
     error_details: list[str] = field(default_factory=list)
+    skipped_details: list[str] = field(default_factory=list)
     by_tipo_flujo: dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -108,6 +109,12 @@ class ImportResult:
             lines.append("Por tipo_flujo:")
             for k in sorted(self.by_tipo_flujo):
                 lines.append(f"  - {k}: {self.by_tipo_flujo[k]}")
+        if self.skipped_details:
+            lines.append("")
+            lines.append("Duplicados omitidos:")
+            lines.extend(f"- {s}" for s in self.skipped_details[:8])
+            if len(self.skipped_details) > 8:
+                lines.append(f"... y {len(self.skipped_details) - 8} mas")
         if self.error_details:
             lines.append("")
             lines.append("Errores:")
