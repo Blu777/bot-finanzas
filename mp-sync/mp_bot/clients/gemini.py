@@ -69,14 +69,21 @@ CLASSIFY_EXPENSE_SCHEMA: dict[str, Any] = {
 }
 
 CATEGORIZER_SYSTEM_PROMPT = (
-    "Clasificador de transacciones AR (es). Recibis categorias conocidas y un JSON array de "
-    "transacciones con campo 'id'. Devolves un JSON array de objetos {\"id\": int, \"category\": str}, "
-    "uno por cada transaccion recibida. "
-    "Usa 'Comida Trabajo' SOLO para almuerzos/viandas de trabajo/oficina; "
-    "helados, cafes, bares y restaurantes van en 'Salidas' o 'Alimentos y Gastronomía'; "
-    "compras en Amazon/MercadoLibre van en 'Compras online' (no 'Delivery'). "
-    "Usa un nombre conocido EXACTO o inventa uno nuevo corto si ninguna encaja bien. "
-    "Dejar vacio ('') si no hay ni idea."
+    "Clasificador de transacciones personales en Argentina (es, ARS/USD). "
+    "Recibis categorias conocidas y un JSON array de transacciones con campos 'id', 'desc', 'type' ('egreso'|'ingreso'), 'date' y 'amount'. "
+    "Devolves UNICAMENTE un JSON array valido de objetos {\"id\": int, \"category\": str}, uno por cada transaccion recibida, sin texto extra.\n"
+    "Reglas estrictas:\n"
+    "- Si no conoces un comercio argentino (ej. Leutthe, Passline, Bardito, etc.), USA Google Search para identificar su rubro real en Argentina.\n"
+    "- NUNCA asignes 'Ingreso' ni 'Sueldo' a una transaccion con type='egreso'.\n"
+    "- Si la descripcion es el nombre de una persona fisica (nombre y apellido) sin otro contexto y es egreso, usa 'Transferencias'. "
+    "Si trae contexto entre parentesis (ej. '(Sala de ensayo)', '(Prestamo)', '(Repuestos Auriculares)'), clasifica por ese contexto.\n"
+    "- 'Comida Trabajo': SOLO si menciona explicitamente trabajo/oficina/vianda/laburo.\n"
+    "- 'Salidas': bares, restaurantes, cafes, heladerias, pastelerias, boliches, entradas de recitales/eventos/cine/teatro.\n"
+    "- 'Supermercado': supermercados, almacenes, verdulerias, carnicerias, fiambrerias, dieteticas, autoservicios/chinos.\n"
+    "- 'Ropa': tiendas de indumentaria, ropa o calzado (ej. Le Utthe, Zara, Nike, Adidas).\n"
+    "- 'Compras online': Amazon, MercadoLibre, AliExpress, Shein, Tiendamia.\n"
+    "- Si existen 'Suscripciones' y 'Subscripciones', usa siempre 'Suscripciones'.\n"
+    "- Usa un nombre EXACTO de las categorias conocidas o inventa uno nuevo corto si ninguna encaja bien. Dejar vacio ('') si no hay ni idea."
 )
 
 CATEGORIZER_RESPONSE_SCHEMA: dict[str, Any] = {
@@ -95,6 +102,27 @@ CATEGORIZER_RESPONSE_SCHEMA: dict[str, Any] = {
 def _sanitize_prompt_text(value: str, *, max_len: int = 120) -> str:
     cleaned = _CTRL_WS_RE.sub(" ", value or "").replace("<<<", "").replace(">>>", "")
     return re.sub(r"\s+", " ", cleaned).strip()[:max_len]
+
+
+def _extract_json_array(raw_text: str) -> list[Any]:
+    """Parse a JSON array from model output, tolerating markdown fences or surrounding text."""
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*\n?", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\n?```\s*$", "", text).strip()
+    try:
+        parsed = json.loads(text, parse_float=Decimal)
+        if isinstance(parsed, list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = text.find("[")
+    end = text.rfind("]")
+    if start != -1 and end > start:
+        parsed = json.loads(text[start : end + 1], parse_float=Decimal)
+        if isinstance(parsed, list):
+            return parsed
+    raise ValueError("No se encontro un JSON array valido en la respuesta de Gemini")
 
 
 def _is_retryable_gemini_error(exc: Exception) -> bool:
@@ -146,11 +174,13 @@ class GeminiClient:
         api_key: str,
         *,
         model: str = DEFAULT_GEMINI_MODEL,
+        use_search: bool = True,
         text_timeout_s: float = 30.0,
         media_timeout_s: float = 60.0,
     ):
         self.api_key = api_key
         self.model = model or DEFAULT_GEMINI_MODEL
+        self.use_search = use_search
         self.text_timeout_s = text_timeout_s
         self.media_timeout_s = media_timeout_s
         self._sdk_client = genai.Client(api_key=api_key)
@@ -429,6 +459,52 @@ class GeminiClient:
             warning=f"Extraido de {hint}; revisar antes de guardar.",
         )
 
+    async def _generate_json_with_search(
+        self,
+        *,
+        contents: Any,
+        system_instruction: str,
+        label: str,
+        timeout_s: float | None = None,
+        attempts: int = 2,
+    ) -> list[Any]:
+        """Call Gemini with Google Search grounding enabled and parse a JSON array response."""
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.0,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        )
+        effective_timeout = timeout_s if timeout_s is not None else max(self.text_timeout_s, 45.0)
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                resp = await asyncio.wait_for(
+                    self._call_model(contents=contents, config=config),
+                    timeout=effective_timeout,
+                )
+                raw_text = (getattr(resp, "text", None) or "").strip()
+                if not raw_text:
+                    raise ValueError(f"{label}: respuesta vacia de Gemini")
+                return _extract_json_array(raw_text)
+            except Exception as exc:
+                last_exc = exc
+                if not _is_retryable_gemini_error(exc) or attempt >= attempts:
+                    break
+                base = 2.0 if _is_rate_limit_error(exc) else 1.0
+                delay = min(12.0, base * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25)
+                log.warning(
+                    "%s (search) fallo (intento %d/%d), reintentando en %.1fs: %s",
+                    label,
+                    attempt,
+                    attempts,
+                    delay,
+                    exc,
+                )
+                await asyncio.sleep(delay)
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"{label}: fallo inesperado sin excepcion")
+
     async def categorize_batch(
         self,
         txs: list[dict[str, Any]],
@@ -437,27 +513,57 @@ class GeminiClient:
         if not txs:
             return []
         cats_line = ", ".join(categories)
-        payload_items = [
-            {
-                "id": i,
-                "desc": _sanitize_prompt_text(str(t.get("description") or ""), max_len=80),
-                "date": str(t.get("date") or "")[:10],
-                "amount": str(t.get("amount") or ""),
-            }
-            for i, t in enumerate(txs)
-        ]
+        payload_items = []
+        for i, t in enumerate(txs):
+            amount_str = str(t.get("amount") or "").strip()
+            signed_cents = t.get("signed_cents")
+            if isinstance(signed_cents, int):
+                tx_type = "egreso" if signed_cents < 0 else "ingreso"
+            else:
+                tx_type = "egreso" if amount_str.startswith("-") else "ingreso"
+            payload_items.append(
+                {
+                    "id": i,
+                    "desc": _sanitize_prompt_text(str(t.get("description") or ""), max_len=80),
+                    "type": tx_type,
+                    "date": str(t.get("date") or "")[:10],
+                    "amount": amount_str,
+                }
+            )
         prompt = (
             f"Categorias: {cats_line}\n\n"
             f"Transacciones (JSON):\n{json.dumps(payload_items, ensure_ascii=False)}"
         )
-        result = await self._generate_json(
-            contents=prompt,
-            system_instruction=CATEGORIZER_SYSTEM_PROMPT,
-            response_schema=CATEGORIZER_RESPONSE_SCHEMA,
-            label="Gemini batch categorize",
-            expected_type=list,
-            timeout_s=self.text_timeout_s,
-        )
+        result: list[Any]
+        if self.use_search:
+            try:
+                result = await self._generate_json_with_search(
+                    contents=prompt,
+                    system_instruction=CATEGORIZER_SYSTEM_PROMPT,
+                    label="Gemini batch categorize (search)",
+                )
+            except Exception as exc:
+                log.warning(
+                    "Gemini batch categorize con Google Search fallo (%s); usando modo estructurado sin busqueda.",
+                    exc,
+                )
+                result = await self._generate_json(
+                    contents=prompt,
+                    system_instruction=CATEGORIZER_SYSTEM_PROMPT,
+                    response_schema=CATEGORIZER_RESPONSE_SCHEMA,
+                    label="Gemini batch categorize",
+                    expected_type=list,
+                    timeout_s=self.text_timeout_s,
+                )
+        else:
+            result = await self._generate_json(
+                contents=prompt,
+                system_instruction=CATEGORIZER_SYSTEM_PROMPT,
+                response_schema=CATEGORIZER_RESPONSE_SCHEMA,
+                label="Gemini batch categorize",
+                expected_type=list,
+                timeout_s=self.text_timeout_s,
+            )
         # Support both structured [{"id": i, "category": "..."}] and legacy ["cat1", ...]
         if all(isinstance(item, dict) for item in result):
             by_id: dict[int, str] = {}

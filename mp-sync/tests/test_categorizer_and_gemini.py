@@ -290,3 +290,97 @@ async def test_categorizer_uses_rules_dedup_and_single_metadata_call() -> None:
     # 1 metadata call per transaction (4 total, not 8-12)
     assert len(ff.meta_calls) == 4
     assert ("10", "Supermercado", ("rule-classified",)) in ff.meta_calls
+
+
+@pytest.mark.asyncio
+async def test_categorizer_history_cache_and_direction_guardrails(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from mp_bot.storage.ledger import Ledger
+
+    assert isinstance(tmp_path, Path)
+    ledger = Ledger(tmp_path / "cat_cache.sqlite")
+    # Pre-seed SQLite cache for "Passline"
+    ledger.set_cached_merchant_category("passline", -1, "Salidas", source="ai")
+
+    pending = [
+        # Resolved from Firefly manual history (preferred over older AI tx)
+        {"id": "20", "attributes": {"transactions": [{"description": "Leutthe", "amount": "70997.00", "type": "withdrawal", "date": "2026-12-22"}]}},
+        # Resolved from SQLite merchant_cache
+        {"id": "21", "attributes": {"transactions": [{"description": "Passline", "amount": "28750.00", "type": "withdrawal", "date": "2026-12-22"}]}},
+        # Sent to Gemini: AI hallucinates "Ingreso" for a withdrawal -> rejected as ai-miss
+        {"id": "22", "attributes": {"transactions": [{"description": "Ignacio Vazquez", "amount": "30000.00", "type": "withdrawal", "date": "2026-12-22"}]}},
+        # Sent to Gemini: AI returns typo "Subscripciones" -> normalized to "Suscripciones" & cached
+        {"id": "23", "attributes": {"transactions": [{"description": "Servicio Cloud X", "amount": "5000.00", "type": "withdrawal", "date": "2026-12-22"}]}},
+    ]
+    history = [
+        {"id": "1", "attributes": {"transactions": [{"description": "Leutthe", "amount": "50000.00", "type": "withdrawal", "date": "2026-12-01", "category_name": "Compras", "tags": ["ai-classified"]}]}},
+        {"id": "2", "attributes": {"transactions": [{"description": "Leutthe", "amount": "60000.00", "type": "withdrawal", "date": "2026-11-15", "category_name": "Ropa", "tags": []}]}},
+    ]
+
+    class _HistFirefly(_FakeCatFirefly):
+        async def list_transactions(self, start: str, end: str, *, limit: int = 100) -> list[dict[str, Any]]:
+            return history
+
+    ff = _HistFirefly(pending, categories=["Ropa", "Salidas", "Ingreso", "Suscripciones", "Subscripciones", "Compras"])
+    gem = _FakeBatchGemini(["Ingreso", "Subscripciones"])
+
+    res = await categorize_pending_async(ff, gem, ledger=ledger)  # type: ignore[arg-type]
+    assert res.from_history == 2
+    assert res.classified == 1
+    assert res.unknown == 1
+    assert res.errors == 0
+    # Only the 2 unknown merchants hit Gemini
+    assert [t["id"] for t in gem.seen_txs] == ["22", "23"]
+    assert ("20", "Ropa") in ff.updated_cats
+    assert ("21", "Salidas") in ff.updated_cats
+    assert ("22", "ai-miss") in ff.added_tags
+    assert ("23", "Suscripciones") in ff.updated_cats
+    # Both Firefly history and AI results persisted into SQLite cache
+    assert ledger.get_cached_merchant_category("leutthe", -1) == "Ropa"
+    assert ledger.get_cached_merchant_category("servicio cloud x", -1) == "Suscripciones"
+    assert "Categorizadas por historial: 2" in res.summary()
+
+
+@pytest.mark.asyncio
+async def test_gemini_categorize_batch_search_fenced_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_configs: list[Any] = []
+    responses: list[Any] = [
+        # 1st call (with google_search): fenced JSON with prose
+        SimpleNamespace(text='Resultado:\n```json\n[{"id": 0, "category": "Ropa"}]\n```'),
+        # 2nd call (with google_search): fails -> falls back to structured JSON
+        RuntimeError("search unavailable"),
+        RuntimeError("search unavailable"),
+        # Fallback structured JSON call succeeds
+        SimpleNamespace(text=json.dumps([{"id": 0, "category": "Salidas"}])),
+    ]
+
+    async def fake_generate(*, model: str, contents: Any, config: Any) -> Any:
+        seen_configs.append(config)
+        nxt = responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    fake_sdk = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate)),
+    )
+    monkeypatch.setattr("mp_bot.clients.gemini.genai.Client", lambda api_key: fake_sdk)
+
+    client = GeminiClient("fake-key", model="gemini-2.5-flash", use_search=True)
+    preds1 = await client.categorize_batch(
+        [{"description": "Leutthe", "date": "2026-12-22", "amount": "-70997.00", "signed_cents": -7099700}],
+        ["Ropa", "Salidas"],
+    )
+    assert preds1 == ["Ropa"]
+    assert seen_configs[0].tools is not None
+
+    preds2 = await client.categorize_batch(
+        [{"description": "Bardito", "date": "2026-12-22", "amount": "-45500.00", "signed_cents": -4550000}],
+        ["Ropa", "Salidas"],
+    )
+    assert preds2 == ["Salidas"]
+    # Last call used structured response_schema fallback
+    assert seen_configs[-1].response_schema is not None

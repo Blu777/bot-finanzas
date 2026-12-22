@@ -714,3 +714,47 @@ class Ledger:
                 f"RETURNING {_LEDGER_SELECT_COLS}"
             ).fetchone()
             return self._row_to_ledger_row(row) if row is not None else None
+
+    def get_cached_merchant_category(self, merchant_key: str, sign: int = -1) -> str | None:
+        """Look up a previously learned or grounded category for (merchant_key, sign)."""
+        key = (merchant_key or "").strip()
+        if not key:
+            return None
+        norm_sign = 1 if sign >= 0 else -1
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT category FROM merchant_cache WHERE merchant_key = ? AND sign = ?",
+                (key, norm_sign),
+            ).fetchone()
+        if row is None:
+            return None
+        cat = str(row["category"] or "").strip()
+        return cat or None
+
+    def set_cached_merchant_category(
+        self,
+        merchant_key: str,
+        sign: int,
+        category: str,
+        *,
+        source: str = "ai",
+    ) -> None:
+        """Upsert a learned or grounded category for (merchant_key, sign)."""
+        key = (merchant_key or "").strip()
+        cat = (category or "").strip()
+        if not key or not cat:
+            return
+        norm_sign = 1 if sign >= 0 else -1
+        with self._db() as conn:
+            conn.execute(
+                """
+                INSERT INTO merchant_cache (merchant_key, sign, category, source, hits, updated_at)
+                VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+                ON CONFLICT(merchant_key, sign) DO UPDATE SET
+                    category = excluded.category,
+                    source = excluded.source,
+                    hits = merchant_cache.hits + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, norm_sign, cat, (source or "ai").strip()[:30]),
+            )

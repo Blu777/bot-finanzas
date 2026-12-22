@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 
 def _strip_accents(value: str) -> str:
@@ -79,6 +79,7 @@ class Settings:
     rule_group_title: str = "mp-bot"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_use_search: bool = True
     local_ledger_csv: str = "/data/ledger.sqlite"
     mp_rules_file: str = ""
     sync_interval_seconds: int = 300
@@ -165,6 +166,8 @@ class Settings:
             rule_group_title=optional("RULE_GROUP_TITLE", "mp-bot"),
             gemini_api_key=source.get("GEMINI_API_KEY", "").strip(),
             gemini_model=optional("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+            gemini_use_search=optional("GEMINI_USE_SEARCH", "true").lower()
+            not in {"0", "false", "no", "off"},
             local_ledger_csv=optional("LOCAL_LEDGER_CSV", "/data/ledger.sqlite"),
             mp_rules_file=source.get("MP_RULES_FILE", "").strip(),
             sync_interval_seconds=sync_interval,

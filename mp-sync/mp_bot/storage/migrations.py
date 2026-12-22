@@ -188,6 +188,18 @@ _SQL_MIGRATIONS: list[tuple[int, str, str]] = [
         "CREATE INDEX IF NOT EXISTS idx_ledger_installment_group "
         "ON ledger_entries(installment_group) WHERE installment_group != ''",
     ),
+    (
+        13,
+        "merchant_cache table for learned/grounded merchant-to-category mappings",
+        "CREATE TABLE IF NOT EXISTS merchant_cache ("
+        "merchant_key TEXT NOT NULL, "
+        "sign INTEGER NOT NULL DEFAULT -1, "
+        "category TEXT NOT NULL, "
+        "source TEXT NOT NULL DEFAULT 'ai', "
+        "hits INTEGER NOT NULL DEFAULT 1, "
+        "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "PRIMARY KEY (merchant_key, sign))",
+    ),
 ]
 
 

@@ -141,7 +141,11 @@ def build_application(
         gemini
         if gemini is not None
         else (
-            GeminiClient(settings.gemini_api_key, model=settings.gemini_model)
+            GeminiClient(
+                settings.gemini_api_key,
+                model=settings.gemini_model,
+                use_search=settings.gemini_use_search,
+            )
             if settings.gemini_api_key
             else None
         )

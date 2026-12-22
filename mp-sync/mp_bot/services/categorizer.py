@@ -1,27 +1,32 @@
-"""Async hybrid transaction categorizer: deterministic rules first, chunked/deduped Gemini batch second."""
+"""Async hybrid transaction categorizer: rules -> Firefly/cache history -> grounded Gemini batch."""
 from __future__ import annotations
 
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from mp_bot.clients.firefly import AsyncFireflyClient
+from mp_bot.clients.firefly import AsyncFireflyClient, FireflyError
 from mp_bot.clients.gemini import GeminiClient
 from mp_bot.domain.money import cents_to_api_amount, decimal_to_cents, normalize_description
 from mp_bot.parser.mp_classifier import classify_mp_movement
 from mp_bot.parser.rules import canonical_category
+from mp_bot.storage.ledger import Ledger
 
 log = logging.getLogger(__name__)
 _MAX_CONCURRENCY = 8
-_AI_BATCH_SIZE = 30
+_AI_BATCH_SIZE = 20
 _AI_BATCH_CONCURRENCY = 2
+_HISTORY_LOOKBACK_DAYS = 180
+_INCOME_ONLY_CATEGORIES = frozenset({"ingreso", "ingresos", "sueldo", "salario"})
 
 
 @dataclass
 class GeminiResult:
     deterministic: int = 0
+    from_history: int = 0
     classified: int = 0
     unknown: int = 0
     errors: int = 0
@@ -31,10 +36,16 @@ class GeminiResult:
     def summary(self) -> str:
         lines = [
             f"Categorizadas por reglas: {self.deterministic}",
-            f"Categorizadas por IA:     {self.classified}",
-            f"Sin categoria (UNKNOWN):  {self.unknown}",
-            f"Errores:                  {self.errors}",
         ]
+        if self.from_history:
+            lines.append(f"Categorizadas por historial: {self.from_history}")
+        lines.extend(
+            [
+                f"Categorizadas por IA:     {self.classified}",
+                f"Sin categoria (UNKNOWN):  {self.unknown}",
+                f"Errores:                  {self.errors}",
+            ]
+        )
         if self.proposed_new:
             lines.append(
                 f"Categorias nuevas propuestas (no creadas): {', '.join(self.proposed_new)}"
@@ -90,11 +101,83 @@ async def _apply_metadata(
         await client.add_tag(group_id, tag)
 
 
+async def _load_firefly_history_map(
+    client: AsyncFireflyClient,
+    cats_map: dict[str, str],
+    *,
+    lookback_days: int = _HISTORY_LOOKBACK_DAYS,
+) -> dict[tuple[str, int], str]:
+    """Build (normalized_description, sign) -> category map from recent Firefly history.
+
+    Prefers manually categorized transactions (without 'ai-classified') over AI-classified ones,
+    and more recent transactions over older ones.
+    """
+    list_fn = getattr(client, "list_transactions", None)
+    if not callable(list_fn):
+        return {}
+    today = date.today()
+    start = (today - timedelta(days=lookback_days)).isoformat()
+    end = (today + timedelta(days=1)).isoformat()
+    try:
+        items = await list_fn(start, end)
+    except FireflyError as exc:
+        log.warning("No se pudo cargar historial de Firefly para categorizacion: %s", exc)
+        return {}
+    except Exception as exc:
+        log.warning("Error inesperado cargando historial de Firefly: %s", exc)
+        return {}
+
+    # Track (is_manual, date_str, category_name) per key
+    best: dict[tuple[str, int], tuple[bool, str, str]] = {}
+    for item in items:
+        for j in item.get("attributes", {}).get("transactions", []):
+            cat_raw = str(j.get("category_name") or "").strip()
+            if not cat_raw or cat_raw.lower() not in cats_map:
+                continue
+            tags = {str(t).strip().lower() for t in (j.get("tags") or [])}
+            if "ai-miss" in tags:
+                continue
+            desc = str(j.get("description") or "").strip()
+            norm = normalize_description(desc)
+            if not norm:
+                continue
+            signed_cents = _signed_amount_cents(j)
+            sign = 1 if signed_cents >= 0 else -1
+            canonical = cats_map[cat_raw.lower()]
+            if sign < 0 and canonical.lower() in _INCOME_ONLY_CATEGORIES:
+                continue
+            is_manual = "ai-classified" not in tags
+            tx_date = str(j.get("date") or "")[:10]
+            key = (norm, sign)
+            prev = best.get(key)
+            if prev is None or (is_manual, tx_date) > (prev[0], prev[1]):
+                best[key] = (is_manual, tx_date, canonical)
+    return {k: v[2] for k, v in best.items()}
+
+
+def _sanitize_ai_category(
+    cat_name: str,
+    signed_cents: int,
+    cats_map: dict[str, str],
+) -> str:
+    """Apply direction and canonical-name guardrails to AI predictions."""
+    cleaned = (cat_name or "").strip()
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    if signed_cents < 0 and lower in _INCOME_ONLY_CATEGORIES:
+        return ""
+    if lower == "subscripciones" and "suscripciones" in cats_map:
+        return cats_map["suscripciones"]
+    return cleaned
+
+
 async def categorize_pending_async(
     client: AsyncFireflyClient,
     gemini: GeminiClient,
     *,
     tag_filter: str = "mercadopago",
+    ledger: Ledger | None = None,
 ) -> GeminiResult:
     res = GeminiResult()
     escaped_tag = (tag_filter or "mercadopago").replace("\\", "\\\\").replace('"', '\\"')
@@ -163,6 +246,54 @@ async def categorize_pending_async(
             unique_keys.append(key)
         grouped[key].append(tx)
 
+    # Check Firefly history & local SQLite merchant cache before calling Gemini
+    history_map = await _load_firefly_history_map(client, cats_map)
+    history_matches: list[tuple[dict[str, Any], str]] = []
+    remaining_keys: list[tuple[str, int]] = []
+    remaining_reps: list[dict[str, Any]] = []
+    for key, rep in zip(unique_keys, unique_reps, strict=True):
+        norm_desc, sign = key
+        matched_cat = history_map.get(key)
+        matched_source = "firefly_history"
+        if not matched_cat and ledger is not None:
+            cached = await asyncio.to_thread(
+                ledger.get_cached_merchant_category, norm_desc, sign
+            )
+            if cached and cached.lower() in cats_map:
+                matched_cat = cats_map[cached.lower()]
+                matched_source = "cache"
+        if matched_cat:
+            if matched_source == "firefly_history" and ledger is not None:
+                await asyncio.to_thread(
+                    ledger.set_cached_merchant_category,
+                    norm_desc,
+                    sign,
+                    matched_cat,
+                    source="firefly_history",
+                )
+            for tx in grouped[key]:
+                history_matches.append((tx, matched_cat))
+        else:
+            remaining_keys.append(key)
+            remaining_reps.append(rep)
+
+    async def _apply_history(tx: dict[str, Any], cat_name: str) -> None:
+        async with sem:
+            try:
+                await _apply_metadata(
+                    client, tx["id"], category_name=cat_name, add_tags=("history-classified",)
+                )
+                res.from_history += 1
+            except Exception as exc:
+                res.errors += 1
+                res.details.append(f"err historial #{tx['id']}: {exc}")
+
+    if history_matches:
+        await asyncio.gather(*(_apply_history(tx, cat) for tx, cat in history_matches))
+
+    if not remaining_reps:
+        return res
+
     ai_sem = asyncio.Semaphore(_AI_BATCH_CONCURRENCY)
     predictions_by_key: dict[tuple[str, int], str] = {}
     failed_keys: set[tuple[str, int]] = set()
@@ -182,22 +313,34 @@ async def categorize_pending_async(
                     f"respuesta IA invalida (len={len(predicted)}, expected={len(chunk_reps)})"
                 )
                 return
-            for key, cat_name in zip(chunk_keys, predicted, strict=True):
-                predictions_by_key[key] = cat_name
+            for key, rep, cat_name in zip(chunk_keys, chunk_reps, predicted, strict=True):
+                predictions_by_key[key] = _sanitize_ai_category(
+                    cat_name, rep["signed_cents"], cats_map
+                )
 
     chunks = [
-        (unique_keys[i : i + _AI_BATCH_SIZE], unique_reps[i : i + _AI_BATCH_SIZE])
-        for i in range(0, len(unique_reps), _AI_BATCH_SIZE)
+        (remaining_keys[i : i + _AI_BATCH_SIZE], remaining_reps[i : i + _AI_BATCH_SIZE])
+        for i in range(0, len(remaining_reps), _AI_BATCH_SIZE)
     ]
     await asyncio.gather(*(_run_chunk(ck, cr) for ck, cr in chunks))
 
     for key in failed_keys:
         res.errors += len(grouped[key])
 
-    to_apply: list[tuple[dict[str, Any], str]] = []
+    to_apply: list[tuple[tuple[str, int], dict[str, Any], str]] = []
+    cached_keys: set[tuple[str, int]] = set()
     for key, cat_name in predictions_by_key.items():
+        if cat_name and cat_name.lower() in cats_map and ledger is not None and key not in cached_keys:
+            cached_keys.add(key)
+            await asyncio.to_thread(
+                ledger.set_cached_merchant_category,
+                key[0],
+                key[1],
+                cats_map[cat_name.lower()],
+                source="ai",
+            )
         for tx in grouped[key]:
-            to_apply.append((tx, cat_name))
+            to_apply.append((key, tx, cat_name))
 
     async def _apply_ai(tx: dict[str, Any], cat_name: str) -> None:
         async with sem:
@@ -225,5 +368,5 @@ async def categorize_pending_async(
                 res.details.append(f"err #{tid}: {exc}")
 
     if to_apply:
-        await asyncio.gather(*(_apply_ai(tx, pred) for tx, pred in to_apply))
+        await asyncio.gather(*(_apply_ai(tx, pred) for _, tx, pred in to_apply))
     return res

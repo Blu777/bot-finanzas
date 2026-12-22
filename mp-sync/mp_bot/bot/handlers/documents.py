@@ -116,7 +116,7 @@ async def _run_json_or_csv_import(
     if rt.gemini is not None and result.created > 0:
         await msg.reply_text("Corriendo IA sobre las pendientes...")
         try:
-            ai = await categorize_pending_async(rt.firefly, rt.gemini)
+            ai = await categorize_pending_async(rt.firefly, rt.gemini, ledger=rt.ledger)
         except Exception as exc:
             log.exception("Gemini fallo post-import")
             await msg.reply_text(sanitize_error(exc, prefix="Gemini error"))

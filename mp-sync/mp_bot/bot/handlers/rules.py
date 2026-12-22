@@ -1,6 +1,7 @@
 """Firefly III category, rule, and AI categorization commands."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from telegram import Update
@@ -10,6 +11,7 @@ from mp_bot.bot.context import get_runtime
 from mp_bot.bot.formatting import sanitize_error, send_chunked_pre, send_chunked_text
 from mp_bot.bot.security import guard_message
 from mp_bot.clients.firefly import FireflyError
+from mp_bot.domain.money import normalize_description
 from mp_bot.services.categorizer import categorize_pending_async
 
 log = logging.getLogger(__name__)
@@ -90,6 +92,12 @@ async def cmd_aprender(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(sanitize_error(exc, prefix="Error creando regla"))
         return
 
+    norm_kw = normalize_description(keyword)
+    if norm_kw:
+        await asyncio.to_thread(
+            rt.ledger.set_cached_merchant_category, norm_kw, -1, category, source="aprender"
+        )
+
     await update.message.reply_text(
         f"OK. Regla #{rule['id']} creada: '{keyword}' -> '{category}'\n"
         "Se aplicara automaticamente en proximos imports."
@@ -127,7 +135,7 @@ async def cmd_categorizar(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     await update.message.reply_text("Buscando pendientes y corriendo IA...")
     try:
-        ai = await categorize_pending_async(rt.firefly, rt.gemini)
+        ai = await categorize_pending_async(rt.firefly, rt.gemini, ledger=rt.ledger)
     except Exception as exc:
         log.exception("Gemini fallo en /categorizar")
         await update.message.reply_text(sanitize_error(exc))
