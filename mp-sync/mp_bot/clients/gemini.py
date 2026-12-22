@@ -469,11 +469,18 @@ class GeminiClient:
         attempts: int = 2,
     ) -> list[Any]:
         """Call Gemini with Google Search grounding enabled and parse a JSON array response."""
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.0,
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-        )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": 0.0,
+            "tools": [types.Tool(google_search=types.GoogleSearch())],
+        }
+        if _supports_thinking_level(self.model):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.MINIMAL
+            )
+        elif _supports_thinking_budget(self.model):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        config = types.GenerateContentConfig(**cfg_kwargs)
         effective_timeout = timeout_s if timeout_s is not None else max(self.text_timeout_s, 45.0)
         last_exc: Exception | None = None
         for attempt in range(1, max(1, attempts) + 1):
