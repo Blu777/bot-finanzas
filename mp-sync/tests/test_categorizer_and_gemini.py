@@ -341,6 +341,22 @@ async def test_categorizer_history_cache_and_direction_guardrails(tmp_path: Any)
     assert ledger.get_cached_merchant_category("servicio cloud x", -1) == "Suscripciones"
     assert "Categorizadas por historial: 2" in res.summary()
 
+    # Subsequent run with all merchants cached skips Firefly 180d history fetch AND Gemini
+    history_calls = 0
+
+    class _CountingHistFirefly(_FakeCatFirefly):
+        async def list_transactions(self, start: str, end: str, *, limit: int = 100) -> list[dict[str, Any]]:
+            nonlocal history_calls
+            history_calls += 1
+            return []
+
+    ff_cached = _CountingHistFirefly(pending[:2], categories=["Ropa", "Salidas"])
+    gem_unused = _FakeBatchGemini([])
+    res_cached = await categorize_pending_async(ff_cached, gem_unused, ledger=ledger)  # type: ignore[arg-type]
+    assert res_cached.from_history == 2
+    assert history_calls == 0
+    assert gem_unused.seen_txs == []
+
 
 @pytest.mark.asyncio
 async def test_gemini_categorize_batch_search_fenced_and_fallback(

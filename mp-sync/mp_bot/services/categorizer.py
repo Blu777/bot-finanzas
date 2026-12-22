@@ -249,36 +249,48 @@ async def categorize_pending_async(
             unique_keys.append(key)
         grouped[key].append(tx)
 
-    # Check Firefly history & local SQLite merchant cache before calling Gemini
-    history_map = await _load_firefly_history_map(client, cats_map)
+    # 1. Check local SQLite merchant_cache first (0 ms, avoids fetching 180d Firefly history when cached)
     history_matches: list[tuple[dict[str, Any], str]] = []
-    remaining_keys: list[tuple[str, int]] = []
-    remaining_reps: list[dict[str, Any]] = []
+    cache_miss_keys: list[tuple[str, int]] = []
+    cache_miss_reps: list[dict[str, Any]] = []
     for key, rep in zip(unique_keys, unique_reps, strict=True):
         norm_desc, sign = key
-        matched_cat = history_map.get(key)
-        matched_source = "firefly_history"
-        if not matched_cat and ledger is not None:
+        cached_cat: str | None = None
+        if ledger is not None:
             cached = await asyncio.to_thread(
                 ledger.get_cached_merchant_category, norm_desc, sign
             )
             if cached and cached.lower() in cats_map:
-                matched_cat = cats_map[cached.lower()]
-                matched_source = "cache"
-        if matched_cat:
-            if matched_source == "firefly_history" and ledger is not None:
-                await asyncio.to_thread(
-                    ledger.set_cached_merchant_category,
-                    norm_desc,
-                    sign,
-                    matched_cat,
-                    source="firefly_history",
-                )
+                cached_cat = cats_map[cached.lower()]
+        if cached_cat:
             for tx in grouped[key]:
-                history_matches.append((tx, matched_cat))
+                history_matches.append((tx, cached_cat))
         else:
-            remaining_keys.append(key)
-            remaining_reps.append(rep)
+            cache_miss_keys.append(key)
+            cache_miss_reps.append(rep)
+
+    # 2. Only fetch Firefly 180-day history if there are still uncached merchants
+    remaining_keys: list[tuple[str, int]] = []
+    remaining_reps: list[dict[str, Any]] = []
+    if cache_miss_keys:
+        history_map = await _load_firefly_history_map(client, cats_map)
+        for key, rep in zip(cache_miss_keys, cache_miss_reps, strict=True):
+            norm_desc, sign = key
+            matched_cat = history_map.get(key)
+            if matched_cat:
+                if ledger is not None:
+                    await asyncio.to_thread(
+                        ledger.set_cached_merchant_category,
+                        norm_desc,
+                        sign,
+                        matched_cat,
+                        source="firefly_history",
+                    )
+                for tx in grouped[key]:
+                    history_matches.append((tx, matched_cat))
+            else:
+                remaining_keys.append(key)
+                remaining_reps.append(rep)
 
     async def _apply_history(tx: dict[str, Any], cat_name: str) -> None:
         async with sem:
