@@ -213,11 +213,68 @@ def format_parse_preview(transactions: list[ParsedExpense], warnings: list[str])
     return "\n".join(lines)
 
 
+_NON_OPERATIVE_CATEGORIES = frozenset(
+    {"movimientos internos", "inversiones", "reserva / cuenta propia"}
+)
+
+
+def summarize_firefly_transactions(
+    txs: list[dict[str, Any]],
+    *,
+    default_currency: str = "ARS",
+) -> dict[str, dict[str, Any]]:
+    """Aggregate Firefly III API transaction items into the same structure as Ledger.summary_by_period."""
+    by_currency: dict[str, dict[str, Any]] = {}
+    for item in txs:
+        for j in item.get("attributes", {}).get("transactions", []):
+            curr = str(j.get("currency_code") or default_currency or "ARS").strip().upper()
+            tx_type = str(j.get("type") or "").strip().lower()
+            try:
+                abs_cents = decimal_to_cents(abs(Decimal(str(j.get("amount") or "0"))))
+            except (InvalidOperation, ValueError, TypeError):
+                continue
+            if abs_cents == 0:
+                continue
+            tags = {str(t).strip().lower() for t in (j.get("tags") or [])}
+            cat = str(j.get("category_name") or "").strip()
+            is_non_op = (
+                tx_type == "transfer"
+                or "no-operativo" in tags
+                or cat.lower() in _NON_OPERATIVE_CATEGORIES
+            )
+            bucket = by_currency.setdefault(
+                curr,
+                {
+                    "expenses_cents": 0,
+                    "income_cents": 0,
+                    "non_operative_cents": 0,
+                    "by_category": {},
+                    "count": 0,
+                },
+            )
+            bucket["count"] += 1
+            if is_non_op:
+                if tx_type == "withdrawal":
+                    bucket["non_operative_cents"] += abs_cents
+                elif tx_type == "deposit":
+                    bucket["income_cents"] += abs_cents
+                continue
+            if tx_type == "withdrawal":
+                bucket["expenses_cents"] += abs_cents
+                cat_label = cat or "Sin categoria"
+                bucket["by_category"][cat_label] = bucket["by_category"].get(cat_label, 0) + abs_cents
+            elif tx_type == "deposit":
+                bucket["income_cents"] += abs_cents
+    return by_currency
+
+
 def format_period_summary(
     label: str,
     start_date: str,
     end_date: str,
     summary_data: dict[str, dict[str, Any]],
+    *,
+    prev_summary_data: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     lines = [f"Resumen {label} ({start_date} a {end_date})"]
     if not summary_data:
@@ -232,7 +289,14 @@ def format_period_summary(
         net = inc - exp
         lines.append("")
         lines.append(f"=== {curr} ({bucket['count']} movs) ===")
-        lines.append(f"  Gastos operativos:  {cents_to_display(-exp, curr)}")
+        delta_note = ""
+        if prev_summary_data and curr in prev_summary_data:
+            prev_exp = int(prev_summary_data[curr].get("expenses_cents") or 0)
+            if prev_exp > 0:
+                diff_pct = ((exp - prev_exp) * 100.0) / prev_exp
+                sign = "+" if diff_pct >= 0 else ""
+                delta_note = f" ({sign}{diff_pct:.0f}% vs anterior)"
+        lines.append(f"  Gastos operativos:  {cents_to_display(-exp, curr)}{delta_note}")
         lines.append(f"  Ingresos:           {cents_to_display(inc, curr)}")
         lines.append(f"  Balance operativo:  {cents_to_display(net, curr)}")
         if non_op > 0:

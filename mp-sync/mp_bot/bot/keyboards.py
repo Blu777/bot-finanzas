@@ -144,3 +144,50 @@ def undo_confirm_keyboard(
             ],
         )
     return InlineKeyboardMarkup(rows)
+
+
+def ai_review_initial_keyboard(token: str, current_category: str) -> InlineKeyboardMarkup:
+    """1-tap review keyboard for an AI-classified merchant."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"OK ({current_category[:18]})",
+                    callback_data=f"air:ok:{token}",
+                ),
+                InlineKeyboardButton("Cambiar", callback_data=f"air:edit:{token}"),
+            ],
+            [
+                InlineKeyboardButton("Guardar como regla", callback_data=f"air:keeprule:{token}"),
+            ],
+        ]
+    )
+
+
+def ai_review_category_keyboard(token: str, categories: list[str]) -> InlineKeyboardMarkup:
+    """Category picker for fixing an AI-classified or UNKNOWN merchant in 1 tap."""
+    rows: list[list[InlineKeyboardButton]] = []
+    shown = categories[:16]
+    for i in range(0, len(shown), 2):
+        row = [
+            InlineKeyboardButton(shown[j][:22], callback_data=f"air:set:{token}:{j}")
+            for j in range(i, min(i + 2, len(shown)))
+        ]
+        rows.append(row)
+    rows.append([InlineKeyboardButton("Ignorar", callback_data=f"air:skip:{token}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def ai_review_rule_prompt_keyboard(token: str, cat_idx: int) -> InlineKeyboardMarkup:
+    """Offer creating a permanent Firefly rule after a 1-tap category fix."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Recordar siempre (regla Firefly)",
+                    callback_data=f"air:mkrule:{token}:{cat_idx}",
+                ),
+                InlineKeyboardButton("Listo", callback_data=f"air:done:{token}"),
+            ]
+        ]
+    )

@@ -162,7 +162,7 @@ async def test_build_application_wires_di_and_shutdown(tmp_path: Path) -> None:
         validate_on_init=True,
     )
     assert RUNTIME_KEY in app.bot_data
-    assert len(app.handlers[0]) == 24
+    assert len(app.handlers[0]) == 25
     assert app.post_init is not None
     assert app.post_shutdown is not None
     await app.post_init(app)

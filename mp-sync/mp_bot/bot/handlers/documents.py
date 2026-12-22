@@ -17,6 +17,7 @@ from telegram.ext import ContextTypes
 from mp_bot.bot.context import get_runtime
 from mp_bot.bot.formatting import code, safe_chat_action, sanitize_error, send_chunked_pre
 from mp_bot.bot.handlers.expenses import send_confirmation_prompt
+from mp_bot.bot.handlers.rules import send_ai_review_prompts
 from mp_bot.bot.security import guard_message
 from mp_bot.services.categorizer import categorize_pending_async
 from mp_bot.services.importer import import_csv_file_async, import_mp_json_file_async
@@ -122,6 +123,14 @@ async def _run_json_or_csv_import(
             await msg.reply_text(sanitize_error(exc, prefix="Gemini error"))
             return
         await send_chunked_pre(msg, ai.summary())
+        if ai.review_items:
+            await send_ai_review_prompts(
+                rt=rt,
+                message=msg,
+                chat_id=msg.chat_id,
+                user_id=update.effective_user.id if update.effective_user else 0,
+                review_items=ai.review_items,
+            )
 
 
 async def handle_inline_json_import(

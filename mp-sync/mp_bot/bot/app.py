@@ -5,9 +5,12 @@ import asyncio
 import logging
 import os
 import time
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,6 +21,11 @@ from telegram.ext import (
 )
 
 from mp_bot.bot.context import RUNTIME_KEY, BotRuntime
+from mp_bot.bot.formatting import (
+    format_period_summary,
+    pre,
+    summarize_firefly_transactions,
+)
 from mp_bot.bot.handlers.commands import (
     cmd_buscar,
     cmd_cuentas,
@@ -40,6 +48,7 @@ from mp_bot.bot.handlers.rules import (
     cmd_categorias,
     cmd_categorizar,
     cmd_reglas,
+    on_ai_review_callback,
 )
 from mp_bot.bot.handlers.undo import cmd_deshacer, on_undo_callback
 from mp_bot.bot.security import PendingStore, RateLimiter
@@ -102,6 +111,55 @@ async def _job_heartbeat(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("Polling detenido; omitiendo actualizacion de heartbeat.")
         return
     await asyncio.to_thread(_write_heartbeat, runtime.settings.heartbeat_file)
+
+
+async def _job_weekly_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
+    runtime: BotRuntime | None = context.application.bot_data.get(RUNTIME_KEY)
+    if runtime is None or not runtime.settings.allowed_chats:
+        return
+    today = date.today()
+    start_cur = (today - timedelta(days=6)).isoformat()
+    end_cur = today.isoformat()
+    start_prev = (today - timedelta(days=13)).isoformat()
+    end_prev = (today - timedelta(days=7)).isoformat()
+
+    cur_data = None
+    prev_data = None
+    list_tx_fn = getattr(runtime.firefly, "list_transactions", None)
+    if callable(list_tx_fn):
+        try:
+            cur_txs, prev_txs = await asyncio.gather(
+                list_tx_fn(start_cur, end_cur),
+                list_tx_fn(start_prev, end_prev),
+            )
+            cur_data = summarize_firefly_transactions(
+                cur_txs, default_currency=runtime.settings.currency
+            )
+            prev_data = summarize_firefly_transactions(
+                prev_txs, default_currency=runtime.settings.currency
+            )
+        except FireflyError as exc:
+            log.warning("Job semanal: Firefly fallo (%s); usando ledger local.", exc)
+    if cur_data is None:
+        cur_data = await asyncio.to_thread(runtime.ledger.summary_by_period, start_cur, end_cur)
+        prev_data = await asyncio.to_thread(runtime.ledger.summary_by_period, start_prev, end_prev)
+
+    text = format_period_summary(
+        "semanal automatico",
+        start_cur,
+        end_cur,
+        cur_data,
+        prev_summary_data=prev_data,
+    )
+    for chat_id in sorted(runtime.settings.allowed_chats):
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=pre(text[:3800]),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            log.warning("No se pudo enviar resumen semanal a chat %s: %s", chat_id, exc)
 
 
 async def _global_error_handler(
@@ -187,6 +245,14 @@ def build_application(
                 first=5,
                 name="health_heartbeat",
             )
+            if settings.weekly_summary_enabled and settings.allowed_chats:
+                local_tz = datetime.now().astimezone().tzinfo
+                application.job_queue.run_daily(
+                    _job_weekly_summary,
+                    time=dt_time(hour=settings.weekly_summary_hour, minute=0, tzinfo=local_tz),
+                    days=(0,),
+                    name="weekly_summary",
+                )
         log.info(
             "Bot inicializado. Chats autorizados: %s",
             settings.allowed_chats or "(bloqueado - configurar TELEGRAM_ALLOWED_CHATS)",
@@ -234,6 +300,7 @@ def build_application(
     app.add_handler(CallbackQueryHandler(on_nl_confirm, pattern=r"^nlc:"))
     app.add_handler(CallbackQueryHandler(on_cat_confirm, pattern=r"^nlcat:"))
     app.add_handler(CallbackQueryHandler(on_undo_callback, pattern=r"^undo:"))
+    app.add_handler(CallbackQueryHandler(on_ai_review_callback, pattern=r"^air:"))
     app.add_error_handler(_global_error_handler)
 
     return app

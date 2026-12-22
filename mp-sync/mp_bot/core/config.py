@@ -83,6 +83,8 @@ class Settings:
     local_ledger_csv: str = "/data/ledger.sqlite"
     mp_rules_file: str = ""
     sync_interval_seconds: int = 300
+    weekly_summary_enabled: bool = True
+    weekly_summary_hour: int = 20
     max_upload_bytes: int = 10 * 1024 * 1024
     max_import_rows: int = 5000
     heartbeat_file: str = str(Path(tempfile.gettempdir()) / "mp_bot_heartbeat")
@@ -143,6 +145,15 @@ class Settings:
                 return default
 
         sync_interval = positive_int("SYNC_INTERVAL_SECONDS", 300)
+        raw_weekly_hour = optional("WEEKLY_SUMMARY_HOUR", "20")
+        weekly_hour = 20
+        try:
+            weekly_hour = int(raw_weekly_hour)
+            if not (0 <= weekly_hour <= 23):
+                errors.append("WEEKLY_SUMMARY_HOUR debe estar entre 0 y 23")
+                weekly_hour = 20
+        except ValueError:
+            errors.append(f"WEEKLY_SUMMARY_HOUR no es un entero valido: {raw_weekly_hour!r}")
         max_upload = positive_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
         max_rows = positive_int("MAX_IMPORT_ROWS", 5000)
 
@@ -171,6 +182,9 @@ class Settings:
             local_ledger_csv=optional("LOCAL_LEDGER_CSV", "/data/ledger.sqlite"),
             mp_rules_file=source.get("MP_RULES_FILE", "").strip(),
             sync_interval_seconds=sync_interval,
+            weekly_summary_enabled=optional("WEEKLY_SUMMARY_ENABLED", "true").lower()
+            not in {"0", "false", "no", "off"},
+            weekly_summary_hour=weekly_hour,
             max_upload_bytes=max_upload,
             max_import_rows=max_rows,
             heartbeat_file=optional(

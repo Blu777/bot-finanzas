@@ -32,6 +32,7 @@ class GeminiResult:
     errors: int = 0
     details: list[str] = field(default_factory=list)
     proposed_new: list[str] = field(default_factory=list)
+    review_items: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> str:
         lines = [
@@ -215,6 +216,8 @@ async def categorize_pending_async(
             try:
                 tags = ("rule-classified",) if is_op else ("rule-classified", "no-operativo")
                 await _apply_metadata(client, tx["id"], category_name=cat_name, add_tags=tags)
+                if ledger is not None:
+                    await asyncio.to_thread(ledger.update_category_by_firefly_id, tx["id"], cat_name)
                 res.deterministic += 1
             except Exception as exc:
                 res.errors += 1
@@ -283,6 +286,8 @@ async def categorize_pending_async(
                 await _apply_metadata(
                     client, tx["id"], category_name=cat_name, add_tags=("history-classified",)
                 )
+                if ledger is not None:
+                    await asyncio.to_thread(ledger.update_category_by_firefly_id, tx["id"], cat_name)
                 res.from_history += 1
             except Exception as exc:
                 res.errors += 1
@@ -330,16 +335,35 @@ async def categorize_pending_async(
     to_apply: list[tuple[tuple[str, int], dict[str, Any], str]] = []
     cached_keys: set[tuple[str, int]] = set()
     for key, cat_name in predictions_by_key.items():
-        if cat_name and cat_name.lower() in cats_map and ledger is not None and key not in cached_keys:
+        group_txs = grouped[key]
+        rep = group_txs[0]
+        is_known_cat = bool(cat_name and cat_name.lower() in cats_map)
+        canonical_for_review = cats_map[cat_name.lower()] if is_known_cat else ""
+        res.review_items.append(
+            {
+                "group_ids": [t["id"] for t in group_txs],
+                "description": rep["description"],
+                "full_description": rep["full_description"],
+                "norm_key": key[0],
+                "sign": key[1],
+                "date": rep["date"],
+                "amount": rep["amount"],
+                "signed_cents": rep["signed_cents"],
+                "category": canonical_for_review,
+                "proposed_new": "" if is_known_cat else cat_name,
+                "status": "ai" if is_known_cat else "unknown",
+            }
+        )
+        if is_known_cat and ledger is not None and key not in cached_keys:
             cached_keys.add(key)
             await asyncio.to_thread(
                 ledger.set_cached_merchant_category,
                 key[0],
                 key[1],
-                cats_map[cat_name.lower()],
+                canonical_for_review,
                 source="ai",
             )
-        for tx in grouped[key]:
+        for tx in group_txs:
             to_apply.append((key, tx, cat_name))
 
     async def _apply_ai(tx: dict[str, Any], cat_name: str) -> None:
@@ -362,6 +386,8 @@ async def categorize_pending_async(
                 await _apply_metadata(
                     client, tid, category_name=canonical, add_tags=("ai-classified",)
                 )
+                if ledger is not None:
+                    await asyncio.to_thread(ledger.update_category_by_firefly_id, tid, canonical)
                 res.classified += 1
             except Exception as exc:
                 res.errors += 1
@@ -369,4 +395,6 @@ async def categorize_pending_async(
 
     if to_apply:
         await asyncio.gather(*(_apply_ai(tx, pred) for _, tx, pred in to_apply))
+    # Prioritize unknown items first in review_items
+    res.review_items.sort(key=lambda item: (0 if item["status"] == "unknown" else 1, item["date"]))
     return res

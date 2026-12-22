@@ -715,6 +715,19 @@ class Ledger:
             ).fetchone()
             return self._row_to_ledger_row(row) if row is not None else None
 
+    def update_category_by_firefly_id(self, firefly_id: str | int, category: str) -> int:
+        """Sync a category change from Firefly back into matching local ledger rows."""
+        fid = str(firefly_id or "").strip()
+        cat = (category or "").strip()
+        if not fid or not cat:
+            return 0
+        with self._db() as conn:
+            cur = conn.execute(
+                "UPDATE ledger_entries SET category = ? WHERE firefly_id = ?",
+                (cat, fid),
+            )
+            return int(cur.rowcount or 0)
+
     def get_cached_merchant_category(self, merchant_key: str, sign: int = -1) -> str | None:
         """Look up a previously learned or grounded category for (merchant_key, sign)."""
         key = (merchant_key or "").strip()

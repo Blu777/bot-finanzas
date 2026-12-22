@@ -19,6 +19,7 @@ from mp_bot.bot.formatting import (
     sanitize_error,
     send_chunked_pre,
     send_chunked_text,
+    summarize_firefly_transactions,
 )
 from mp_bot.bot.security import guard_message, is_allowed
 from mp_bot.clients.firefly import FireflyError
@@ -208,7 +209,18 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(str(exc))
         return
 
-    summary_data = await asyncio.to_thread(rt.ledger.summary_by_period, start_date, end_date)
+    summary_data = None
+    list_tx_fn = getattr(rt.firefly, "list_transactions", None)
+    if callable(list_tx_fn):
+        try:
+            ff_txs = await list_tx_fn(start_date, end_date)
+            summary_data = summarize_firefly_transactions(
+                ff_txs, default_currency=rt.settings.currency
+            )
+        except FireflyError as exc:
+            log.warning("Firefly fallo en /resumen; usando ledger local: %s", exc)
+    if summary_data is None:
+        summary_data = await asyncio.to_thread(rt.ledger.summary_by_period, start_date, end_date)
     text = format_period_summary(label, start_date, end_date, summary_data)
     await send_chunked_pre(update.message, text)
 

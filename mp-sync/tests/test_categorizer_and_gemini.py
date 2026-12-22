@@ -384,3 +384,186 @@ async def test_gemini_categorize_batch_search_fenced_and_fallback(
     assert preds2 == ["Salidas"]
     # Last call used structured response_schema fallback
     assert seen_configs[-1].response_schema is not None
+
+
+@pytest.mark.asyncio
+async def test_ai_review_1tap_fix_rule_creation_and_weekly_summary(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from mp_bot.bot.app import _job_weekly_summary
+    from mp_bot.bot.context import RUNTIME_KEY, BotRuntime
+    from mp_bot.bot.formatting import format_period_summary, summarize_firefly_transactions
+    from mp_bot.bot.handlers.rules import on_ai_review_callback, send_ai_review_prompts
+    from mp_bot.bot.security import PendingStore, RateLimiter
+    from mp_bot.core.config import Settings
+    from mp_bot.domain.models import LedgerRow
+    from mp_bot.storage.ledger import Ledger
+
+    assert isinstance(tmp_path, Path)
+    ledger = Ledger(tmp_path / "review.sqlite")
+    row_id, _ = ledger.append(
+        LedgerRow(
+            date="2026-12-22",
+            description="Leutthe",
+            amount_cents=-7099700,
+            category="Compras",
+            firefly_id="685",
+            sync_status="synced",
+        )
+    )
+
+    class _ReviewFF:
+        def __init__(self) -> None:
+            self.updated: list[tuple[str, str]] = []
+            self.rules_created: list[tuple[str, str]] = []
+
+        async def list_categories(self) -> list[dict[str, Any]]:
+            return [
+                {"id": "1", "attributes": {"name": "Ropa"}},
+                {"id": "2", "attributes": {"name": "Salidas"}},
+            ]
+
+        async def update_transaction_category(self, gid: str, cat: str) -> dict[str, Any]:
+            self.updated.append((gid, cat))
+            return {}
+
+        async def get_or_create_rule_group(self, title: str) -> dict[str, Any]:
+            return {"id": "2", "attributes": {"title": title}}
+
+        async def find_rule_by_title(self, gid: str, title: str) -> dict[str, Any] | None:
+            return None
+
+        async def create_keyword_to_category_rule(
+            self, gid: str, kw: str, cat: str, title: str | None = None
+        ) -> dict[str, Any]:
+            self.rules_created.append((kw, cat))
+            return {"id": "99", "attributes": {"title": title or f"{kw} -> {cat}"}}
+
+        async def list_transactions(self, start: str, end: str, *, limit: int = 100) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "685",
+                    "attributes": {
+                        "transactions": [
+                            {
+                                "type": "withdrawal",
+                                "amount": "70997.00",
+                                "currency_code": "ARS",
+                                "category_name": "Ropa",
+                                "tags": [],
+                            }
+                        ]
+                    },
+                }
+            ]
+
+    ff = _ReviewFF()
+    settings = Settings(
+        bot_token="123:abc",
+        allowed_chats=frozenset({111}),
+        firefly_url="http://ff",
+        firefly_token="tok",
+        asset_id=1,
+        asset_accounts={"default": 1},
+    )
+    rt = BotRuntime(
+        settings=settings,
+        firefly=ff,  # type: ignore[arg-type]
+        ledger=ledger,
+        sync=None,  # type: ignore[arg-type]
+        gemini=None,
+        rate_limiter=RateLimiter(min_interval_s=0.0),
+        pending_store=PendingStore(ttl_seconds=600.0),
+    )
+
+    sent_msgs: list[tuple[str, Any]] = []
+
+    class _FakeMsg:
+        def __init__(self, mid: int = 50) -> None:
+            self.message_id = mid
+
+        async def reply_text(self, text: str, reply_markup: Any = None) -> _FakeMsg:
+            sent_msgs.append((text, reply_markup))
+            return _FakeMsg(50 + len(sent_msgs))
+
+    await send_ai_review_prompts(
+        rt=rt,
+        message=_FakeMsg(),  # type: ignore[arg-type]
+        chat_id=111,
+        user_id=222,
+        review_items=[
+            {
+                "group_ids": ["685"],
+                "description": "Leutthe",
+                "norm_key": "leutthe",
+                "sign": -1,
+                "date": "2026-12-22",
+                "amount": "-70997.00",
+                "category": "Compras",
+                "status": "ai",
+            }
+        ],
+    )
+    assert len(sent_msgs) == 1
+    first_kb = sent_msgs[0][1]
+    edit_cb = first_kb.inline_keyboard[0][1].callback_data
+    token = edit_cb.split(":")[2]
+
+    edits: list[str] = []
+
+    class _FakeQuery:
+        def __init__(self, data: str) -> None:
+            self.data = data
+            self.message = SimpleNamespace(message_id=51)
+
+        async def answer(self, text: str = "", show_alert: bool = False) -> None:
+            return None
+
+        async def edit_message_text(self, text: str, **kwargs: Any) -> None:
+            edits.append(text)
+
+    ctx = SimpleNamespace(application=SimpleNamespace(bot_data={RUNTIME_KEY: rt}), bot=None)
+
+    # 1. Tap "set" to Ropa (index 0)
+    upd_set = SimpleNamespace(
+        callback_query=_FakeQuery(f"air:set:{token}:0"),
+        effective_chat=SimpleNamespace(id=111),
+        effective_user=SimpleNamespace(id=222),
+    )
+    await on_ai_review_callback(upd_set, ctx)  # type: ignore[arg-type]
+    assert ("685", "Ropa") in ff.updated
+    updated_row = ledger.get_by_id(row_id)
+    assert updated_row is not None and updated_row.category == "Ropa"
+    assert ledger.get_cached_merchant_category("leutthe", -1) == "Ropa"
+
+    # 2. Tap "mkrule" to persist Firefly rule
+    upd_rule = SimpleNamespace(
+        callback_query=_FakeQuery(f"air:mkrule:{token}:0"),
+        effective_chat=SimpleNamespace(id=111),
+        effective_user=SimpleNamespace(id=222),
+    )
+    await on_ai_review_callback(upd_rule, ctx)  # type: ignore[arg-type]
+    assert ("leutthe", "Ropa") in ff.rules_created
+    assert any("Regla guardada" in e for e in edits)
+
+    # 3. Firefly summary helper + weekly summary job
+    summary = summarize_firefly_transactions(await ff.list_transactions("2026-12-16", "2026-12-22"))
+    assert summary["ARS"]["expenses_cents"] == 7099700
+    assert summary["ARS"]["by_category"]["Ropa"] == 7099700
+    rendered = format_period_summary("semana", "2026-12-16", "2026-12-22", summary, prev_summary_data=summary)
+    assert "(+0% vs anterior)" in rendered
+
+    bot_sent: list[tuple[int, str]] = []
+
+    class _FakeBot:
+        async def send_message(self, chat_id: int, text: str, parse_mode: Any = None) -> None:
+            bot_sent.append((chat_id, text))
+
+    job_ctx = SimpleNamespace(
+        application=SimpleNamespace(bot_data={RUNTIME_KEY: rt}),
+        bot=_FakeBot(),
+    )
+    await _job_weekly_summary(job_ctx)  # type: ignore[arg-type]
+    assert len(bot_sent) == 1
+    assert bot_sent[0][0] == 111
+    assert "Ropa" in bot_sent[0][1]
